@@ -40,8 +40,10 @@ from tests.test_builder import FAKE_HUGO
 from tests.test_ui import make_draft
 
 
-def _target(default_branch: str = "main") -> tuple[publisher.RepoTarget, FakeRepoOps]:
-    ops = FakeRepoOps(default_branch=default_branch)
+def _target(
+    default_branch: str = "main", *, strict_tree: bool = False
+) -> tuple[publisher.RepoTarget, FakeRepoOps]:
+    ops = FakeRepoOps(default_branch=default_branch, strict_tree=strict_tree)
     target = publisher.RepoTarget(
         ops=ops, owner="o", repo="r", default_branch=default_branch, token_provider=lambda: "tok"
     )
@@ -1247,3 +1249,272 @@ def test_run_log_hides_preview_link_after_teardown_and_ui_next_is_strict(
     assert exc.value.code == "draft_deleted"
     images_after = len(list(services.store.images_dir.rglob("*.json")))
     assert images_after == images_before
+
+
+# --- Review finding regression tests ----------------------------------------
+
+
+@pytest.mark.parametrize("close_before_delete", [False, True])
+def test_delete_after_republish_pr_with_changed_images_unpublishes_live_set(
+    store: Store, monkeypatch: pytest.MonkeyPatch, close_before_delete: bool
+) -> None:
+    """Finding 1: an unmerged republish PR that attached a new image and
+    detached an old image overwrote `Draft.published`, but Delete must
+    unpublish what is actually on main (delete old.png, never ask GitHub to
+    delete unmerged new.png)."""
+    monkeypatch.setattr(watcher, "refresh_from_target", lambda *a, **k: None)
+    target, ops = _target(strict_tree=True)
+
+    draft, _ = store.create_draft("scott")
+    old_img, _ = store.put_image(png_bytes((10, 20, 30)), "old.png")
+    store.attach_image(draft.id, old_img.image_id, "inline", "scott")
+    store.save_draft(
+        draft.id,
+        "scott",
+        0,
+        {"title": "Image Churn Post", "date": "2026-08-15"},
+        "![old](old.png)\n\nV1.\n",
+    )
+    store.act_on_draft(draft.id, "submit", "scott", True)
+    _, pub_run = store.act_on_draft(draft.id, "approve", "scott", True)
+    assert pub_run is not None
+    publisher.run_one(store, target, pub_run)
+    pub_watch = store.get_watch(draft.id)
+    assert pub_watch is not None
+    ops.merge(pub_watch.pr_number)
+    watcher.check_one(store, target, pub_watch)
+
+    live = store.get_draft(draft.id)
+    assert live.status == "published"
+    assert live.slug is not None
+    assert live.published is not None
+    live_post_path = live.published["post_path"]
+    old_image_path = f"static/images/{live.image_dir}/old.png"
+    assert ops.main_files == {live_post_path, old_image_path}
+
+    # Revise: detach old.png, attach new.png, and open a republish PR.
+    store.detach_image(draft.id, old_img.image_id, "editor")
+    new_img, _ = store.put_image(png_bytes((200, 100, 50)), "new.png")
+    store.attach_image(draft.id, new_img.image_id, "inline", "editor")
+    store.save_draft(
+        draft.id,
+        "editor",
+        live.version_no,
+        live.frontmatter,
+        "![new](new.png)\n\nV2.\n",
+    )
+    store.act_on_draft(draft.id, "submit", "editor", True)
+    _, repub_run = store.act_on_draft(draft.id, "approve", "editor", True)
+    assert repub_run is not None
+    publisher.run_one(store, target, repub_run)
+    repub_watch = store.get_watch(draft.id)
+    assert repub_watch is not None and repub_watch.kind == "publish"
+
+    # Draft.published now holds the unmerged republish PR's image list.
+    assert [i["path"] for i in (store.get_draft(draft.id).published or {})["images"]] == [
+        f"static/images/{live.image_dir}/new.png"
+    ]
+
+    if close_before_delete:
+        ops.close_unmerged(repub_watch.pr_number)
+        assert watcher.check_one(store, target, repub_watch) == "closed"
+        assert store.get_draft(draft.id).status == "in_review"
+        _, run = store.act_on_draft(draft.id, "delete", "editor", True)
+        assert run is not None and run.kind == "unpublish"
+    else:
+        _, run = store.act_on_draft(draft.id, "delete", "editor", True)
+        assert run is not None and run.kind == "delete"
+
+    # Under strict_tree=True, asking GitHub to delete unmerged new.png raises 422.
+    finished = publisher.run_one(store, target, run)
+    assert finished.status == "succeeded", finished.result
+    assert store.get_draft(draft.id).delete_pending is True
+
+    unpub_watch = store.get_watch(draft.id)
+    assert unpub_watch is not None and unpub_watch.kind == "unpublish"
+    ops.merge(unpub_watch.pr_number)
+    assert watcher.check_one(store, target, unpub_watch) == "merged"
+
+    # Both the post and old.png were removed from main; nothing left behind.
+    assert ops.main_files == set()
+    final = store.get_draft(draft.id)
+    assert final.status == "deleted"
+    assert final.delete_pending is False
+    assert final.live_published is None
+
+
+@pytest.mark.parametrize("legacy_no_live_field", [False, True])
+def test_delete_from_post_draft_unpublishes_warns_and_reconciles_quiet(
+    client: TestClient,
+    services: Services,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_no_live_field: bool,
+) -> None:
+    """Finding 2(1): a draft imported via `from_post` sits in `drafting` with
+    `source_post` set and `published` None while its post is live on main.
+    Delete must warn, unpublish it first (removing post + images from main),
+    move to `deleted` on merge, and leave reconciliation clean."""
+    store = services.store
+    monkeypatch.setattr(watcher, "refresh_from_target", lambda *a, **k: None)
+
+    slug = "imported-live-post"
+    post_path = f"content/posts/{slug}.md"
+    image_path = f"static/images/{slug}/pic.png"
+    (store.site_dir / "content" / "posts").mkdir(parents=True, exist_ok=True)
+    (store.site_dir / "static" / "images" / slug).mkdir(parents=True, exist_ok=True)
+    (store.site_dir / post_path).write_text(
+        f"---\ntitle: Imported Live\ndate: '2026-08-15'\n---\n![pic](/images/{slug}/pic.png)\n",
+        encoding="utf-8",
+    )
+    (store.site_dir / image_path).write_bytes(png_bytes((40, 80, 120)))
+    # Write Post record directly (simulating a post on main without a published draft).
+    post = Post(slug=slug, path=post_path, title="Imported Live", date="2026-08-15", sha="abc123")
+    store._write_json(store.posts_dir / f"{slug}.json", post.model_dump(mode="json"))
+    store.index.upsert_post(post)
+
+    draft, _ = store.create_draft("agent", from_post=slug)
+    assert draft.status == "drafting"
+    assert draft.published is None
+    assert draft.source_post is not None
+
+    if legacy_no_live_field:
+        # Simulate a legacy record written before `live_published` existed.
+        draft.live_published = None
+        store._write_json(store._draft_path(draft.id), draft.model_dump(mode="json"))
+        draft = store.get_draft(draft.id)
+
+    assert store.is_live_on_main(draft) is True
+
+    # Editor and board both warn that deleting takes the post off the live site.
+    assert "taken off the live site" in client.get(f"/content/drafts/{draft.id}").text
+    assert "taken off the live site" in client.get("/content/drafts").text
+
+    # Delete must queue an unpublish run rather than moving straight to deleted.
+    pending, unpub_run = store.act_on_draft(draft.id, "delete", "editor", True)
+    assert pending.status == "drafting"
+    assert pending.delete_pending is True
+    assert unpub_run is not None and unpub_run.kind == "unpublish"
+
+    target, ops = _target(strict_tree=True)
+    ops.main_files = {post_path, image_path}
+
+    finished = publisher.run_one(store, target, unpub_run)
+    assert finished.status == "succeeded", finished.result
+    watch = store.get_watch(draft.id)
+    assert watch is not None and watch.kind == "unpublish"
+    ops.merge(watch.pr_number)
+    assert watcher.check_one(store, target, watch) == "merged"
+
+    assert ops.main_files == set()
+    deleted = store.get_draft(draft.id)
+    assert deleted.status == "deleted"
+    assert deleted.delete_pending is False
+
+    # Remove the post from site_dir (matching main after merge) and reconcile:
+    # must raise zero flags.
+    (store.site_dir / post_path).unlink()
+    gitrepo.init_repo(store.site_dir)
+    (store.site_dir / "config.yaml").write_text("baseURL: /\n", encoding="utf-8")
+    gitrepo.commit_all(store.site_dir, "post removed", "test")
+    admin = AdminServices.build(data_dir)
+    monkeypatch.setattr(reconcile, "build_repo_target", lambda a: target)
+    monkeypatch.setattr(reconcile, "refresh_from_target", lambda *a, **k: None)
+    summary = reconcile.run(store, admin)
+    assert summary.flags_created == 0
+    assert store.list_flags(resolved=False) == []
+
+
+@pytest.mark.parametrize("legacy_no_live_field", [False, True])
+def test_ordinary_unpublish_merged_after_save_is_no_longer_live_and_deletes_cleanly(
+    client: TestClient,
+    services: Services,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_no_live_field: bool,
+) -> None:
+    """Finding 2(2): a published post with an ordinary unpublish PR open can be
+    saved (moving to `drafting`). When that unpublish PR merges, `draft.status`
+    stays `drafting`, but the post is gone from main: `is_live_on_main` must be
+    False, the UI must not warn about the live site, and Delete must move it
+    straight to `deleted` without queuing a doomed unpublish run."""
+    store = services.store
+    draft_id, target, ops = _publish_and_merge(store, monkeypatch, title="Unpublished Mid-Edit")
+
+    _, unpub_run = store.act_on_draft(draft_id, "unpublish", "editor", True)
+    assert unpub_run is not None
+    publisher.run_one(store, target, unpub_run)
+    watch = store.get_watch(draft_id)
+    assert watch is not None and watch.kind == "unpublish"
+
+    # Save while the ordinary unpublish PR is open -> status moves to drafting.
+    before_save = store.get_draft(draft_id)
+    store.save_draft(
+        draft_id, "editor", before_save.version_no, before_save.frontmatter, "Reworking.\n"
+    )
+    assert store.get_draft(draft_id).status == "drafting"
+
+    if legacy_no_live_field:
+        legacy = store.get_draft(draft_id)
+        legacy.live_published = None
+        store._write_json(store._draft_path(draft_id), legacy.model_dump(mode="json"))
+
+    # Now the ordinary unpublish PR merges while the draft is in `drafting`.
+    ops.merge(watch.pr_number)
+    assert watcher.check_one(store, target, watch) == "merged"
+
+    after_merge = store.get_draft(draft_id)
+    assert after_merge.status == "drafting"
+    assert after_merge.live_published is None
+    assert store.is_live_on_main(after_merge) is False
+
+    # UI confirmation prompt must NOT say the post is still on the live site.
+    assert "taken off the live site" not in client.get(f"/content/drafts/{draft_id}").text
+    assert "taken off the live site" not in client.get("/content/drafts").text
+
+    # Delete moves straight to `deleted` with no unpublish run queued.
+    deleted, run = store.act_on_draft(draft_id, "delete", "editor", True)
+    assert deleted.status == "deleted"
+    assert deleted.delete_pending is False
+    assert run is None
+
+
+def test_delete_after_unpublish_merged_in_drafting_and_new_publish_pr_opened_does_not_unpublish(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Extension of Finding 2(2): after an ordinary unpublish PR merges while
+    the draft is in `drafting`, opening a brand-new publish PR overwrites
+    `draft.published` back to `kind="publish"`. Deleting while that new PR is
+    open must only close the PR and move to `deleted`, never unpublish."""
+    draft_id, target, ops = _publish_and_merge(store, monkeypatch, title="Unpub Then Repub")
+    ops.strict_tree = True
+
+    _, unpub_run = store.act_on_draft(draft_id, "unpublish", "editor", True)
+    assert unpub_run is not None
+    publisher.run_one(store, target, unpub_run)
+    watch = store.get_watch(draft_id)
+    assert watch is not None
+
+    before_save = store.get_draft(draft_id)
+    store.save_draft(
+        draft_id, "editor", before_save.version_no, before_save.frontmatter, "Fresh take.\n"
+    )
+    ops.merge(watch.pr_number)
+    assert watcher.check_one(store, target, watch) == "merged"
+    assert ops.main_files == set()
+
+    # Submit and approve a brand-new publish PR (not merged).
+    store.act_on_draft(draft_id, "submit", "editor", True)
+    _, pub2 = store.act_on_draft(draft_id, "approve", "editor", True)
+    assert pub2 is not None
+    publisher.run_one(store, target, pub2)
+    pub2_watch = store.get_watch(draft_id)
+    assert pub2_watch is not None and pub2_watch.kind == "publish"
+    assert store.is_live_on_main(store.get_draft(draft_id)) is False
+
+    # Delete closes PR #3 and goes straight to `deleted` without unpublishing.
+    _, del_run = store.act_on_draft(draft_id, "delete", "editor", True)
+    assert del_run is not None and del_run.kind == "delete"
+    finished = publisher.run_one(store, target, del_run)
+    assert finished.status == "succeeded", finished.result
+    assert store.get_draft(draft_id).status == "deleted"
+    assert store.get_watch(draft_id) is None

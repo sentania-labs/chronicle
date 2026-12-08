@@ -783,7 +783,9 @@ class Store:
             )
         return warnings
 
-    def _fill_from_post(self, draft: Draft, slug: str) -> tuple[Draft, list[str]]:
+    def _fill_from_post(
+        self, draft: Draft, slug: str, *, static_dir: str | None = None
+    ) -> tuple[Draft, list[str]]:
         """Populate a new draft from a published post record and its file on main.
 
         The frontmatter allowlist is not enforced with a 422 here the way a
@@ -853,8 +855,54 @@ class Store:
             allowed.get("shareImage"),
         )
         draft.images = images
+        draft.live_published = {
+            "kind": "source_post",
+            "post_path": post.path,
+            "url": convert.post_url(draft, post.slug),
+            "date": post.date,
+            "images": self.site_images_for_post(post.path, draft.image_dir, static_dir=static_dir),
+            "post_blob_sha": post.sha,
+        }
         warnings.extend(image_warnings)
         return draft, warnings
+
+    def site_images_for_post(
+        self, post_path: str, image_dir: str, static_dir: str | None = None
+    ) -> list[dict[str, str]]:
+        """Image files currently on main (in `site_dir`) owned by a post:
+        everything under `<static_dir>/images/<image_dir>/` and, for a page
+        bundle (`index.md`), sibling files beside the post file."""
+        resolved_static = static_dir or digest_mod.read_static_dir_from_state(self.data_dir)
+        site_root = self.site_dir.resolve()
+        results: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        def _add(file_path: Path, url: str) -> None:
+            if not file_path.is_file():
+                return
+            try:
+                rel = file_path.resolve().relative_to(site_root).as_posix()
+            except ValueError:
+                return
+            if rel in seen:
+                return
+            seen.add(rel)
+            results.append({"path": rel, "url": url})
+
+        source_path = self.site_dir / post_path
+        if source_path.name == "index.md" and source_path.parent.is_dir():
+            for p in sorted(source_path.parent.iterdir()):
+                if p.is_file() and p != source_path:
+                    _add(p, p.name)
+
+        for candidate_static in dict.fromkeys((resolved_static, "static")):
+            bundle_dir = self.site_dir / candidate_static / "images" / image_dir
+            if bundle_dir.is_dir():
+                for p in sorted(bundle_dir.iterdir()):
+                    if p.is_file():
+                        _add(p, f"/images/{image_dir}/{p.name}")
+
+        return results
 
     def _referenced_images(
         self, body: str, feature_image: Any, share_image: Any
@@ -979,13 +1027,18 @@ class Store:
             return drafts
 
     def _last_main_states(self, draft_ids: set[str]) -> dict[str, str]:
-        """For each draft id, the last status among `published`, `unpublished`,
-        and `deleted` recorded in the event log (or `published` if an event
-        moved out of `published`). Used to tell whether a revised or approved
-        draft is currently live on main without adding a redundant field."""
+        """For each draft id, the last main-branch state (`published`,
+        `unpublished`, or `deleted`) recorded in the event log.
+
+        Tracks `draft.publish_recorded` / `draft.unpublish_recorded` so that a
+        `draft.pr_merged` event whose `to_status` did not change (for example
+        an ordinary unpublish PR merging after a save already moved the draft
+        to `drafting`) still resolves to `unpublished` instead of staying
+        `published`."""
         if not draft_ids or not self.events_file.exists():
             return {}
         states: dict[str, str] = {}
+        last_pr_kind: dict[str, str] = {}
         with self.events_file.open("r", encoding="utf-8") as handle:
             for line in handle:
                 if not line.strip():
@@ -994,10 +1047,21 @@ class Store:
                 did = payload.get("draft_id")
                 if did not in draft_ids:
                     continue
+                etype = payload.get("type")
                 to_status = payload.get("to_status")
                 from_status = payload.get("from_status")
+                if etype == "draft.publish_recorded":
+                    last_pr_kind[did] = "publish"
+                elif etype == "draft.unpublish_recorded":
+                    last_pr_kind[did] = "unpublish"
                 if to_status in ("published", "unpublished", "deleted"):
                     states[did] = to_status
+                elif etype == "draft.pr_merged":
+                    kind = last_pr_kind.get(did)
+                    if kind == "unpublish":
+                        states[did] = "unpublished"
+                    elif kind == "publish":
+                        states[did] = "published"
                 elif from_status == "published":
                     states[did] = "published"
         return states
@@ -1005,17 +1069,24 @@ class Store:
     def live_on_main_ids(self, drafts: list[Draft]) -> set[str]:
         """Ids among `drafts` that currently correspond to a live post on main.
 
-        A post can be live on main while its draft is in `published`, or after
+        A post can be live on main while its draft is in `published`, after
         editing/previewing moved it to `drafting`, `in_review`,
-        `revision_requested`, or `approved` (with a republish PR open). A
-        never-merged first publish PR also populates `Draft.published`, so we
-        check the event log and post records for non-`published` statuses."""
+        `revision_requested`, or `approved` (with a republish PR open), or
+        when imported from main via `from_post` (`source_post` set, `published`
+        None). A never-merged first publish PR also populates `Draft.published`,
+        and an ordinary unpublish PR can merge while the draft is in `drafting`
+        (leaving `to_status == "drafting"`), so we check `live_published`, the
+        event log, and post records."""
         live: set[str] = set()
         ambiguous: list[Draft] = []
         for draft in drafts:
             if draft.status == "published":
                 live.add(draft.id)
-            elif draft.status in ("unpublished", "deleted") or draft.published is None:
+            elif draft.status in ("unpublished", "deleted"):
+                continue
+            elif draft.live_published is not None:
+                live.add(draft.id)
+            elif draft.published is None and draft.source_post is None:
                 continue
             else:
                 ambiguous.append(draft)
@@ -1023,15 +1094,24 @@ class Store:
             return live
         states = self._last_main_states({draft.id for draft in ambiguous})
         for draft in ambiguous:
+            pub = draft.published or {}
+            if (
+                pub.get("kind") == "unpublish"
+                and isinstance(pub.get("pr_number"), int)
+                and self._find_pr_event(draft.id, "merged", pub["pr_number"]) is not None
+            ):
+                continue
             last_state = states.get(draft.id)
             if last_state == "published":
                 live.add(draft.id)
             elif last_state in ("unpublished", "deleted"):
                 continue
-            elif (draft.published or {}).get("kind") == "digest" or (
-                draft.slug and (self.posts_dir / f"{draft.slug}.json").exists()
-            ):
-                live.add(draft.id)
+            else:
+                source_slug = (draft.source_post or {}).get("slug") or draft.slug
+                if pub.get("kind") == "digest" or (
+                    source_slug and (self.posts_dir / f"{source_slug}.json").exists()
+                ):
+                    live.add(draft.id)
         return live
 
     def is_live_on_main(self, draft: Draft) -> bool:
@@ -2532,7 +2612,7 @@ class Store:
                 continue
             draft = Draft(id=new_id(), created_at=now_stamp(), updated_at=now_stamp())
             try:
-                draft, _warnings = self._fill_from_post(draft, post.slug)
+                draft, _warnings = self._fill_from_post(draft, post.slug, static_dir=static_dir)
             except ApiError as exc:
                 log.warning(
                     "digest: skipping published-record import for post %r: %s",
@@ -2542,6 +2622,7 @@ class Store:
                 continue
             draft.status = "published"
             placed = convert.placements(draft, draft.image_dir or post.slug, static_images_dir)
+            site_images = (draft.live_published or {}).get("images") or []
             draft.published = {
                 "kind": "digest",
                 "branch": None,
@@ -2553,6 +2634,10 @@ class Store:
                 "date": post.date,
                 "images": [{"path": p.site_path, "url": p.url} for p in placed],
                 "post_blob_sha": post.sha,
+            }
+            draft.live_published = {
+                **draft.published,
+                "images": site_images if site_images else draft.published["images"],
             }
             self._write_json(self._draft_path(draft.id), draft.model_dump(mode="json"))
             self._append_event(
@@ -2603,6 +2688,14 @@ class Store:
         draft = self.get_draft(draft_id)
         if not draft.frontmatter.get("date"):
             draft.frontmatter = {**draft.frontmatter, "date": date}
+        if (
+            draft.live_published is None
+            and draft.published is not None
+            and self.is_live_on_main(draft)
+        ):
+            # Preserve a legacy live record before overwriting `draft.published`
+            # with a newly opened republish or unpublish PR.
+            draft.live_published = dict(draft.published)
         draft.published = {
             "kind": kind,
             "branch": branch,
@@ -2849,12 +2942,41 @@ class Store:
                 pr_number=pr_number,
             )
 
+        effective_kind = watch_kind
+        if effective_kind is None and draft.published is not None:
+            if draft.published.get("pr_number") == pr_number:
+                effective_kind = draft.published.get("kind")
+            elif to_status == "published":
+                effective_kind = "publish"
+            elif to_status in ("unpublished", "deleted"):
+                effective_kind = "unpublish"
+
+        update_live = False
+        new_live_published = draft.live_published
+        if event == "merged":
+            if (
+                effective_kind == "publish"
+                and draft.published is not None
+                and draft.published.get("kind") == "publish"
+            ):
+                new_live_published = dict(draft.published)
+                update_live = draft.live_published != new_live_published
+            elif effective_kind == "unpublish" and draft.live_published is not None:
+                new_live_published = None
+                update_live = True
+
         teardown_run: Run | None = None
-        if draft.status != to_status or (clear_delete_pending and draft.delete_pending):
+        if (
+            draft.status != to_status
+            or (clear_delete_pending and draft.delete_pending)
+            or update_live
+        ):
             moving_to_deleted = to_status == "deleted" and draft.status != "deleted"
             draft.status = to_status
             if clear_delete_pending:
                 draft.delete_pending = False
+            if update_live:
+                draft.live_published = new_live_published
             draft.updated_at = now_stamp()
             self._write_json(self._draft_path(draft_id), draft.model_dump(mode="json"))
             if moving_to_deleted:
@@ -3106,6 +3228,10 @@ class Store:
             draft = self.get_draft(flag.draft_id)
             from_status = draft.status
             draft.status = new_status
+            if new_status == "unpublished":
+                draft.live_published = None
+            elif new_status == "published" and draft.live_published is None and draft.published:
+                draft.live_published = dict(draft.published)
             draft.updated_at = now_stamp()
             self._write_json(self._draft_path(draft.id), draft.model_dump(mode="json"))
             self._append_event(

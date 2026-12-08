@@ -196,6 +196,16 @@ class Draft(BaseModel):
     # reconciliation's content_drift check compares against post_blob_sha,
     # and republish reads date from here to keep it stable (spec section 9).
     published: dict[str, Any] | None = None
+    # What is currently live on main (post_path, url, date, images,
+    # post_blob_sha): recorded when a publish/republish PR actually merges,
+    # when digest lands a published working record, or when a draft is
+    # imported with `from_post`, and cleared when an unpublish PR merges or
+    # reconciliation marks the post unpublished. Kept separate from
+    # `published` because `_publish` overwrites `published` the moment a
+    # republish PR opens (before it merges), whereas unpublish and republish
+    # stale-image cleanup need what is actually on main. None when not live
+    # or on legacy records written before this field existed.
+    live_published: dict[str, Any] | None = None
     # Suggested social announcements, one optional entry per channel in
     # ANNOUNCEMENT_CHANNELS (ADR 021). Draft-only: never frontmatter, never
     # part of the converted post, never sent anywhere by Chronicle. A record

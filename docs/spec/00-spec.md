@@ -75,8 +75,12 @@ the image store. An index is derived from the files and rebuildable.
   preview or publish, then immutable), `title`, frontmatter (Hugo allowlist,
   same field order the dashboard port uses today), `body`.
 - `status`: `drafting`, `in_review`, `revision_requested`, `approved`,
-  `published`, `unpublished`, `rejected`. (`previewed` is no longer
+  `published`, `unpublished`, `rejected`, `deleted`. (`previewed` is no longer
   produced: a preview never changes a status. See ADR 023.)
+- `delete_pending`: boolean, true while a delete is waiting on GitHub (closing
+  an open publish/republish PR or waiting for an unpublish PR to merge). Not a
+  status: the draft keeps its current status until the delete settles, and
+  writes and actions are refused with 409 while it is set.
 - `source_submission` (optional), `source_post` (set when imported from main).
 - `images[]`: manifest of `{image_id, filename, role}` with role `inline`
   or `feature`.
@@ -126,16 +130,27 @@ draft:      drafting -> in_review -> revision_requested -> drafting
                                   -> approved -> published
             published -> (revise) -> drafting ... -> published (republish)
             published -> unpublished (PR merged) -> (restore) -> drafting
+            any status -> (delete) -> deleted -> (restore) -> drafting
 ```
 
 Rules:
 
 - Any author may move a draft to `in_review`. Only Scott (UI) may
-  `approve`, `reject`, `request_revision`, or `unpublish`.
+  `approve`, `reject`, `request_revision`, `unpublish`, `delete`, or
+  `restore`.
 - `approved` opens the PR. `published` is set only when the service observes
   the merge on GitHub and re-pulls main.
 - `unpublish` opens a PR that deletes the post and its images. `unpublished`
   is set on observed merge.
+- `delete` moves a non-live post with no open publish PR straight to `deleted`
+  (queuing a `preview_teardown` job for the builder if a preview exists). If
+  an open publish/republish PR exists, or the post is live on main in any
+  status, `delete` sets `delete_pending` and runs the PR close and/or
+  unpublish through the publisher; observing the unpublish merge moves the
+  post to `deleted` and queues preview teardown, while a failed run or a
+  closed-without-merge unpublish PR clears `delete_pending` and restores
+  editability at the prior status. A `deleted` post is frozen until `restore`
+  returns it to `drafting` with its slug, `image_dir`, url, and date intact.
 - Republish reuses the original publish date. First publish stamps today in
   America/Chicago.
 - Every transition writes an event. Events are the wake source for a future
@@ -162,13 +177,16 @@ The UI uses the same API through a session (see section 11).
 
 - `POST /v1/drafts` create, optionally `from_submission` or `from_post`
   (imports a published post from main into a draft).
-- `GET /v1/drafts?status=...`
+- `GET /v1/drafts?status=...` omits `deleted` posts when `status` is not
+  supplied; `?status=deleted` lists them.
 - `GET /v1/drafts/{id}` returns content, current version number, images,
-  status, and `editing` (`{holder, since, expires_at}` while the draft is
-  open in the editor, else null).
+  status, `delete_pending`, and `editing` (`{holder, since, expires_at}` while
+  the draft is open in the editor, else null).
 - `PUT /v1/drafts/{id}` requires `base_version`. Returns 409 with the
-  current version and a diff summary if `base_version` is stale. Never
-  overwrites silently. Accepts an optional `message`.
+  current version and a diff summary if `base_version` is stale. Returns 409
+  with `delete_pending` while a delete is pending, or 409 with `draft_deleted`
+  once `status` is `deleted` (frozen until restored). Never overwrites
+  silently. Accepts an optional `message`.
 - While a draft is open in the editor (a lease renewed every 30 seconds,
   lapsing 2 minutes after the last renewal), a `PUT` by any other identity
   returns 423 `draft_being_edited` with the holder, since, and expiry (ADR
@@ -181,18 +199,28 @@ The UI uses the same API through a session (see section 11).
   `n=0`: it is not review of any version, and a resuming writer still needs it.
 - `POST /v1/drafts/{id}/actions/{action}` where action is one of `submit`
   (to in_review), `preview`, `approve`, `request_revision` (with feedback),
-  `reject` (with feedback), `restore`, `unpublish`. Returns a run id where a
-  build or GitHub operation results.
-- `GET /v1/drafts/{id}/status` returns status, last run, preview URL,
-  branch, PR URL.
+  `reject` (with feedback), `restore`, `unpublish`, `delete`. Returns a run id
+  where a build, preview teardown, or GitHub operation results. `delete` is
+  UI-reserved (403 `action_reserved` for other tokens) and refuses with 409
+  `run_in_progress` if a preview, publish, unpublish, or delete run is in
+  flight. While `delete_pending` is true, every action returns 409
+  `delete_pending`; on a `deleted` draft, only `restore` is allowed (other
+  actions return 409).
+- `GET /v1/drafts/{id}/status` returns status, `delete_pending`, last run,
+  preview URL, branch, PR URL.
 
 **Images**
 
 - `POST /v1/images` multipart upload. Returns `image_id`. Enforces size
   ceiling (default 5 MB), allowed types (png, jpg, webp, gif), and strips
   metadata. Duplicate content returns the existing id.
-- `PUT /v1/drafts/{id}/images/{image_id}` attaches with a role.
-- `DELETE /v1/drafts/{id}/images/{image_id}` detaches.
+- `PUT /v1/drafts/{id}/images/{image_id}` attaches with a role. Refused with
+  409 (`delete_pending` or `draft_deleted`) when the draft is frozen.
+- `DELETE /v1/drafts/{id}/images/{image_id}` detaches. Refused with 409
+  (`delete_pending` or `draft_deleted`) when the draft is frozen.
+- `POST /v1/drafts/{id}/images/{image_id}/rename` renames an attached image and
+  rewrites body references. Refused with 409 (`delete_pending` or
+  `draft_deleted`) when the draft is frozen.
 
 **Posts and runs**
 
@@ -216,7 +244,8 @@ Served at the root of the instance's hostname. Three tabs.
 - **Content**: submissions queue, drafts by status, the editor (markdown
   with frontmatter fields, image attach, save with conflict handling, the
   editor lock), and the action buttons Scott needs: request revision with
-  feedback, reject, approve, unpublish, restore. There is no import tab: digest
+  feedback, reject, approve, unpublish, delete, restore (with a Deleted filter
+  on the board; deleted posts are omitted by default). There is no import tab: digest
   already records every post on main, so a manual import would front
   something that has already happened. Importing a published post into a
   draft (`from_post`) remains a capability of the API and of reconciliation's
@@ -303,9 +332,9 @@ Ongoing admin pages:
 - Consumers: bearer tokens, hashed at rest, named, revocable. Every API
   endpoint requires one, reads included. The UI backend is a consumer with
   its own `ui` token; browsers never hold a token. Actions the lifecycle
-  reserves for Scott (approve, reject, request revision, unpublish) are
-  allowed only to the `ui` token in this revision, which is what "Scott via
-  the UI" means until user login exists.
+  reserves for Scott (approve, reject, request revision, unpublish, delete,
+  restore) are allowed only to the `ui` token in this revision, which is what
+  "Scott via the UI" means until user login exists.
 - Admin: password session cookie. Admin routes and the tokens store are
   mounted so the api container's request handlers for content cannot read
   App credentials directly; a narrow internal interface signs GitHub calls.

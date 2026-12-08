@@ -24,6 +24,7 @@ import httpx
 from . import convert, lint
 from . import digest as digest_mod
 from .admin_deps import AdminServices, InstallationToken
+from .errors import ApiError
 from .github_client import (
     AppRepoOps,
     GitHubApiError,
@@ -243,12 +244,11 @@ def _publish(
     # Check for dangling image references before conversion (issue 86).
     _check_missing_image_refs(draft)
 
-    date = (
-        (draft.published or {}).get("date") or draft.frontmatter.get("date") or stamp_publish_date()
-    )
+    prior_record = draft.live_published or draft.published
+    date = (prior_record or {}).get("date") or draft.frontmatter.get("date") or stamp_publish_date()
     stamped_frontmatter = dict(draft.frontmatter)
     stamped_frontmatter.setdefault("date", date)
-    if draft.published:
+    if prior_record:
         stamped_frontmatter["lastmod"] = stamp_publish_date()
     linted_body, lint_warnings = lint.lint_and_normalize_body(draft.body, slug=draft.slug)
     for warning in lint_warnings:
@@ -282,22 +282,27 @@ def _publish(
         )
         images.append({"path": placement.site_path, "url": placement.url})
 
-    # A republish that detached an image since the last publish must delete
-    # its old blob from main, or `record_publish_result` below overwrites
-    # the saved image list and a later unpublish never learns the orphan
-    # needs removing (round C4 review, P2). Skip when the last recorded
-    # operation was an unpublish, because those files are already gone.
+    # A republish that detached an image since the last merged publish must
+    # delete its old blob from main, or `record_publish_result` below
+    # overwrites the saved image list and a later unpublish never learns the
+    # orphan needs removing (round C4 review, P2). Read from `live_published`
+    # (what is actually on main) rather than an unmerged republish PR's
+    # `draft.published`, falling back to `draft.published` only for legacy live
+    # records written before `live_published` existed.
+    live_record = draft.live_published
+    if live_record is None and store.is_live_on_main(draft):
+        live_record = draft.published
     prior_paths = (
         set()
-        if (draft.published or {}).get("kind") == "unpublish"
-        else {image["path"] for image in (draft.published or {}).get("images", [])}
+        if not live_record or live_record.get("kind") == "unpublish"
+        else {image["path"] for image in live_record.get("images", [])}
     )
     new_paths = {placement.site_path for placement in converted.images}
     for stale_path in sorted(prior_paths - new_paths):
         entries.append({"path": stale_path, "mode": "100644", "type": "blob", "sha": None})
 
     tree_sha = ops.create_tree(base_tree, entries)
-    verb = "update" if draft.published else "publish"
+    verb = "update" if prior_record else "publish"
     commit_sha = ops.create_commit(f"chronicle: {verb} {draft.slug}", tree_sha, [base_sha])
 
     branch = f"post/{draft.slug}"
@@ -347,10 +352,51 @@ def _publish(
     }
 
 
+def _live_unpublish_target(store: Store, draft: Draft) -> dict[str, Any] | None:
+    """The post and image set currently live on main for `draft`.
+
+    Prefers `draft.live_published` (recorded when a publish PR actually merged,
+    on digest, or on `from_post`) so an unmerged republish PR that overwrote
+    `draft.published` cannot poison the delete tree with unmerged images or
+    omit detached images still on main. Falls back to `draft.published` for
+    legacy records written before `live_published` existed, and to
+    `draft.source_post` for legacy `from_post` imports with no `published`
+    dict yet.
+    """
+    if draft.live_published is not None:
+        return draft.live_published
+    if draft.published is not None:
+        return draft.published
+    if draft.source_post is not None:
+        slug = draft.source_post.get("slug") or draft.slug or ""
+        post_path = draft.source_post.get("path") or ""
+        if not post_path:
+            return None
+        date = str(draft.frontmatter.get("date") or "")
+        sha = str(draft.source_post.get("sha") or "")
+        if slug:
+            try:
+                post = store.get_post(slug)
+                date = post.date or date
+                sha = post.sha or sha
+            except ApiError:
+                pass
+        images = store.site_images_for_post(post_path, draft.image_dir or slug)
+        return {
+            "kind": "source_post",
+            "post_path": post_path,
+            "url": convert.post_url(draft, slug),
+            "date": date,
+            "images": images,
+            "post_blob_sha": sha,
+        }
+    return None
+
+
 def _unpublish(
     store: Store, ops: GitHubRepoOps, default_branch: str, draft: Draft, run: Run
 ) -> dict[str, Any]:
-    published = draft.published
+    published = _live_unpublish_target(store, draft)
     if not published:
         raise PublishFailed(
             "not_published", f"draft {draft.id} has no recorded publish to unpublish"
