@@ -1067,3 +1067,183 @@ def test_confirmation_prompt_warns_of_live_site_removal_for_published_and_revise
     assert f"/content/drafts/{live_id}/actions/delete" in board
     assert f"/content/drafts/{revised_id}/actions/delete" in board
     assert "onclick=" not in board and "onsubmit=" not in board
+
+
+# --- Self-review regression & security tests --------------------------------
+
+
+def test_redelete_after_torn_down_latest_preview_does_not_queue_spurious_teardown(
+    store: Store, tmp_path: Path
+) -> None:
+    """When run2 replaced run1 and run2 was torn down, restoring and deleting
+    again without a rebuild must not fall back to run1."""
+    draft, _ = store.create_draft("scott")
+    store.save_draft(draft.id, "scott", 0, {"title": "Two Previews"}, "V1.\n")
+    settings = _builder_settings(store.data_dir, tmp_path)
+    leases = LeaseDirectory(store.data_dir / "state" / "builder" / "leases", 60)
+
+    _, p1 = store.act_on_draft(draft.id, "preview", "scott", True)
+    assert p1 is not None
+    assert builder_runner.tick(store, settings, leases) is True
+
+    d = store.get_draft(draft.id)
+    store.save_draft(draft.id, "scott", d.version_no, d.frontmatter, "V2.\n")
+    _, p2 = store.act_on_draft(draft.id, "preview", "scott", True)
+    assert p2 is not None
+    assert builder_runner.tick(store, settings, leases) is True
+
+    _, td1 = store.act_on_draft(draft.id, "delete", "scott", True)
+    assert td1 is not None and td1.teardown_run_id == p2.id
+    assert builder_runner.tick(store, settings, leases) is True
+
+    # Restore and delete again without rebuilding: no teardown should queue.
+    store.act_on_draft(draft.id, "restore", "scott", True)
+    deleted_again, td2 = store.act_on_draft(draft.id, "delete", "scott", True)
+    assert deleted_again.status == "deleted"
+    assert td2 is None
+
+
+def test_watcher_defers_while_delete_run_is_building_on_publish_watch(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If a delete run is actively closing a publish/republish PR, the watcher
+    must not observe the closed PR and clear delete_pending mid-delete."""
+    draft_id, target, ops = _publish_and_merge(store, monkeypatch, title="Race Guard")
+    draft = store.get_draft(draft_id)
+    store.save_draft(draft_id, "editor", draft.version_no, draft.frontmatter, "V2.\n")
+    store.act_on_draft(draft_id, "submit", "editor", True)
+    _, repub_run = store.act_on_draft(draft_id, "approve", "editor", True)
+    assert repub_run is not None
+    publisher.run_one(store, target, repub_run)
+    watch = store.get_watch(draft_id)
+    assert watch is not None and watch.kind == "publish"
+
+    _, del_run = store.act_on_draft(draft_id, "delete", "editor", True)
+    assert del_run is not None and del_run.kind == "delete"
+    # Simulate publisher mid-flight: delete run is building and just closed PR.
+    store.start_run(
+        del_run.id, publisher.PUBLISHER_ACTOR, "", False, built_version=draft.version_no
+    )
+    ops.close_pull(watch.pr_number)
+
+    assert watcher.check_one(store, target, watch) == "open"
+    still = store.get_draft(draft_id)
+    assert still.delete_pending is True
+    assert still.status == "approved"
+    assert store.get_watch(draft_id) is not None
+
+
+def test_teardown_rejects_traversal_build_id_and_never_wipes_preview_root(
+    store: Store, tmp_path: Path
+) -> None:
+    draft, _ = store.create_draft("scott")
+    store.save_draft(draft.id, "scott", 0, {"title": "Safe Teardown"}, "Body.\n")
+    settings = _builder_settings(store.data_dir, tmp_path)
+    leases = LeaseDirectory(store.data_dir / "state" / "builder" / "leases", 60)
+
+    _, p1 = store.act_on_draft(draft.id, "preview", "scott", True)
+    assert p1 is not None
+    assert builder_runner.tick(store, settings, leases) is True
+    slug = store.get_draft(draft.id).slug
+    assert slug is not None
+
+    # Plant an unrelated sibling preview to verify it can never be touched.
+    sibling = store.preview_dir / "other-post"
+    sibling.mkdir(parents=True, exist_ok=True)
+    (sibling / "index.html").write_text("keep", encoding="utf-8")
+
+    # 1) Traversal teardown_run_id must fail cleanly without touching anything outside .builds/.
+    bad_run = store._queue_run(
+        draft.id, "preview_teardown", teardown_slug=slug, teardown_run_id="../other-post"
+    )
+    store.index.upsert_run(bad_run)
+    assert builder_runner.tick(store, settings, leases) is True
+    assert store.get_run(bad_run.id).status == "failed"
+    assert (sibling / "index.html").exists()
+
+    # 2) A symlink pointing to preview_root itself must unlink the symlink
+    #    only and never rmtree preview_root.
+    dest = store.preview_dir / slug
+    dest.unlink()
+    dest.symlink_to(".")
+    root_run = store._queue_run(
+        draft.id, "preview_teardown", teardown_slug=slug, teardown_run_id=None
+    )
+    store.index.upsert_run(root_run)
+    assert builder_runner.tick(store, settings, leases) is True
+    assert not dest.is_symlink()
+    assert (sibling / "index.html").exists()
+
+
+def test_legacy_non_symlink_teardown_ignores_newer_failed_preview_run(
+    store: Store, tmp_path: Path
+) -> None:
+    draft, _ = store.create_draft("scott")
+    store.save_draft(draft.id, "scott", 0, {"title": "Legacy Dir"}, "Body.\n")
+    settings = _builder_settings(store.data_dir, tmp_path)
+    leases = LeaseDirectory(store.data_dir / "state" / "builder" / "leases", 60)
+
+    _, p1 = store.act_on_draft(draft.id, "preview", "scott", True)
+    assert p1 is not None
+    assert builder_runner.tick(store, settings, leases) is True
+    slug = store.get_draft(draft.id).slug
+    assert slug is not None
+
+    # Replace the symlink with a legacy non-symlink directory.
+    dest = store.preview_dir / slug
+    dest.unlink()
+    dest.mkdir()
+    (dest / "index.html").write_text("legacy", encoding="utf-8")
+
+    # Record a newer failed preview run.
+    _, p2 = store.act_on_draft(draft.id, "preview", "scott", True)
+    assert p2 is not None
+    store.start_run(p2.id, "test-builder", "0.164.0", False)
+    store.finish_run(p2.id, "test-builder", succeeded=False, result={"error_class": "hugo_failed"})
+
+    # Delete and run teardown: legacy directory must still be removed.
+    _, td = store.act_on_draft(draft.id, "delete", "scott", True)
+    assert td is not None and td.teardown_run_id == p1.id
+    assert builder_runner.tick(store, settings, leases) is True
+    assert not dest.exists()
+
+
+def test_run_log_hides_preview_link_after_teardown_and_ui_next_is_strict(
+    client: TestClient, services: Services, tmp_path: Path
+) -> None:
+    draft_id = make_draft(services, "drafting", title="Log Page Check")
+    settings = _builder_settings(services.store.data_dir, tmp_path)
+    leases = LeaseDirectory(services.store.data_dir / "state" / "builder" / "leases", 60)
+
+    _, preview_run = services.store.act_on_draft(draft_id, "preview", "editor", True)
+    assert preview_run is not None
+    assert builder_runner.tick(services.store, settings, leases) is True
+
+    # Before teardown: run log page links to the preview URL.
+    before = client.get(f"/runs/{preview_run.id}").text
+    assert 'href="http://localhost:8080/preview/' in before
+
+    # Delete via UI with a traversal-style `next` value: must ignore `next`
+    # and redirect to the draft page rather than `/content/drafts/../admin`.
+    resp = client.post(
+        f"/content/drafts/{draft_id}/actions/delete",
+        data={"next": "/content/drafts/../admin"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    assert resp.headers["location"] == f"/content/drafts/{draft_id}"
+
+    # Run teardown; now the old preview run log page reports removed instead of a link.
+    assert builder_runner.tick(services.store, settings, leases) is True
+    after = client.get(f"/runs/{preview_run.id}").text
+    assert "preview: removed" in after
+    assert 'href="http://localhost:8080/preview/' not in after
+
+    # Uploading an image to a deleted draft fails with draft_deleted and leaves no blob.
+    images_before = len(list(services.store.images_dir.rglob("*.json")))
+    with pytest.raises(ApiError) as exc:
+        services.store.put_and_attach_image(draft_id, png_bytes(), "bad.png", "inline", "editor")
+    assert exc.value.status_code == 409
+    assert exc.value.code == "draft_deleted"
+    images_after = len(list(services.store.images_dir.rglob("*.json")))
+    assert images_after == images_before

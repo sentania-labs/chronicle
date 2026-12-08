@@ -838,15 +838,7 @@ async def draft_action(
             status_code=exc.status_code,
         )
     raw_next = str(form_data.get("next") or "")
-    target = (
-        raw_next
-        if raw_next.startswith("/content/drafts")
-        and not raw_next.startswith("//")
-        and "\r" not in raw_next
-        and "\n" not in raw_next
-        and "\\" not in raw_next
-        else f"/content/drafts/{draft_id}"
-    )
+    target = raw_next if raw_next == "/content/drafts" else f"/content/drafts/{draft_id}"
     return RedirectResponse(target, status_code=303)
 
 

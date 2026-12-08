@@ -1419,21 +1419,24 @@ def _success_result_html(result: dict[str, Any], post_url: str | None) -> str:
     in `result` itself, so the caller derives it from the built version's (or
     the draft's) frontmatter before this function ever sees it."""
     rows = []
-    preview_url = result.get("preview_url")
-    # A run with no derivable post link falls back to the site root.
-    primary_url = post_url if isinstance(post_url, str) and post_url else preview_url
-    if isinstance(primary_url, str) and primary_url:
-        safe_url = escape(primary_url)
-        rows.append(f'<li>preview: <a href="{safe_url}">{safe_url}</a></li>')
-    if (
-        isinstance(post_url, str)
-        and post_url
-        and isinstance(preview_url, str)
-        and preview_url
-        and preview_url != post_url
-    ):
-        safe_site_url = escape(preview_url)
-        rows.append(f'<li>preview site: <a href="{safe_site_url}">{safe_site_url}</a></li>')
+    if result.get("torn_down"):
+        rows.append("<li>preview: removed</li>")
+    else:
+        preview_url = result.get("preview_url")
+        # A run with no derivable post link falls back to the site root.
+        primary_url = post_url if isinstance(post_url, str) and post_url else preview_url
+        if isinstance(primary_url, str) and primary_url:
+            safe_url = escape(primary_url)
+            rows.append(f'<li>preview: <a href="{safe_url}">{safe_url}</a></li>')
+        if (
+            isinstance(post_url, str)
+            and post_url
+            and isinstance(preview_url, str)
+            and preview_url
+            and preview_url != post_url
+        ):
+            safe_site_url = escape(preview_url)
+            rows.append(f'<li>preview site: <a href="{safe_site_url}">{safe_site_url}</a></li>')
     slug = result.get("slug")
     if isinstance(slug, str) and slug:
         rows.append(f"<li>slug: {escape(slug)}</li>")

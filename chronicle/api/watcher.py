@@ -112,13 +112,27 @@ def _handle_closed(store: Store, watch: WatchEntry) -> None:
     )
 
 
+def _delete_run_building(store: Store, watch: WatchEntry) -> bool:
+    """True while the publisher is actively closing this publish PR for a
+    pending delete. The watcher defers so it cannot observe the PR as an
+    ordinary closed-without-merge event and clear `delete_pending` mid-delete."""
+    if watch.kind != "publish":
+        return False
+    active = store.active_publish_run(watch.draft_id)
+    return active is not None and active.kind == "delete" and active.status == "building"
+
+
 def check_one(store: Store, target: RepoTarget, watch: WatchEntry) -> str:
     """Poll one watched PR; returns "merged", "closed", or "open"."""
+    if _delete_run_building(store, watch):
+        return "open"
     pr = target.ops.get_pull(watch.pr_number)
     if pr.get("merged"):
         _handle_merged(store, target, watch)
         return "merged"
     if pr.get("state") == "closed":
+        if _delete_run_building(store, watch):
+            return "open"
         _handle_closed(store, watch)
         return "closed"
     return "open"

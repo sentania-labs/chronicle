@@ -1401,16 +1401,21 @@ class Store:
         return run
 
     def last_succeeded_preview_run(self, draft_id: str) -> Run | None:
-        """The newest succeeded preview run for `draft_id` that has not been
-        torn down, or None. Walks succeeded preview runs so a failed rebuild
-        does not hide an older preview still serving on disk."""
+        """The newest succeeded preview run for `draft_id` if it has not been
+        torn down, else None. Queries succeeded preview runs so a failed
+        rebuild does not hide an older preview still serving on disk, and
+        stops at the newest succeeded run so a torn-down preview never falls
+        back to an even older build that `_atomic_swap` already replaced."""
         for run_id in self.index.succeeded_run_ids(draft_id, "preview"):
             try:
                 run = self.get_run(run_id)
             except ApiError:
                 continue
-            if run.status == "succeeded" and not (run.result or {}).get("torn_down"):
-                return run
+            if run.status != "succeeded":
+                continue
+            if (run.result or {}).get("torn_down"):
+                return None
+            return run
         return None
 
     def _queue_preview_teardown_if_needed(self, draft: Draft) -> Run | None:
@@ -1816,6 +1821,9 @@ class Store:
         can have named it anything, and the editor would otherwise insert text
         that does not parse.
         """
+        draft = self.get_draft(draft_id)
+        self._refuse_if_frozen(draft, "given a new image")
+        self._refuse_while_publishing(draft, "given a new image")
         record, created = self._put_image_unlocked(raw, filename)
         try:
             if role == "inline" and not is_plain_filename(record.filename):
@@ -1826,7 +1834,6 @@ class Store:
                     "reference cannot carry (spaces, parentheses or other punctuation); "
                     "attach it as the feature image, or upload a different copy",
                 )
-            draft = self.get_draft(draft_id)
             derived: str | None = None
             if self._would_collide(draft, record.image_id, record.filename):
                 derived = self._unique_filename(draft, record.image_id, record.filename)

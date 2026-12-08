@@ -515,14 +515,24 @@ def teardown_one(
         if not is_valid_slug(slug):
             raise OSError(f"invalid preview slug {slug!r}")
         preview_root = store.preview_dir.resolve()
+        builds_root = (preview_root / ".builds").resolve()
         destination = store.preview_dir / slug
-        target_build = output_path(store, target_run_id) if target_run_id else None
+        target_build: Path | None = None
+        if target_run_id:
+            candidate = output_path(store, target_run_id).resolve()
+            if not candidate.is_relative_to(builds_root) or candidate == builds_root:
+                raise OSError(f"invalid teardown build id {target_run_id!r}")
+            target_build = candidate
         kept_newer = False
         if destination.is_symlink():
             current_target = destination.resolve()
-            if target_build is None or current_target == target_build.resolve():
+            if target_build is None or current_target == target_build:
                 destination.unlink()
-                if current_target.exists() and current_target.is_relative_to(preview_root):
+                if (
+                    current_target.exists()
+                    and current_target.is_relative_to(builds_root)
+                    and current_target != builds_root
+                ):
                     shutil.rmtree(current_target)
             else:
                 # A newer preview replaced the symlink after a restore: keep
@@ -533,7 +543,7 @@ def teardown_one(
         elif destination.exists():
             # Legacy non-symlink directory: only remove if no newer preview
             # succeeded after the target run.
-            newest_preview = store.last_run(draft.id, kind="preview")
+            newest_preview = store.last_succeeded_preview_run(draft.id)
             if (
                 target_run_id is None
                 or newest_preview is None
