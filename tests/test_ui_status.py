@@ -14,8 +14,8 @@ from fastapi.testclient import TestClient
 from chronicle.api.deps import Services
 from chronicle.api.models import DRAFT_STATUSES, FeedbackEntry
 from chronicle.api.ui_status import (
-    FOUR_WORDS,
     STATUS_LABELS,
+    STATUS_WORDS,
     Detail,
     came_back_from_review,
     filter_options,
@@ -40,16 +40,17 @@ EXPECTED = {
     "approved": "Approved",
     "published": "Published",
     "rejected": "Rejected",
+    "deleted": "Deleted",
 }
 
 
-def test_every_status_has_a_label_and_the_labels_are_exactly_four_words() -> None:
+def test_every_status_has_a_label_and_the_labels_match_status_words() -> None:
     # A status added to the state machine fails here until it is given a label.
     assert set(STATUS_LABELS) == set(DRAFT_STATUSES)
-    assert FOUR_WORDS == ("Draft", "Approved", "Published", "Rejected")
+    assert STATUS_WORDS == ("Draft", "Approved", "Published", "Rejected", "Deleted")
     for status in DRAFT_STATUSES:
         assert status_label(status) == EXPECTED[status]
-    assert set(STATUS_LABELS.values()) == set(FOUR_WORDS)
+    assert set(STATUS_LABELS.values()) == set(STATUS_WORDS)
 
 
 def test_expected_table_covers_the_whole_state_machine() -> None:
@@ -320,15 +321,16 @@ def test_an_approved_post_shows_exactly_one_approved_badge(
 # --- The filter ------------------------------------------------------------
 
 
-def test_the_filter_lists_four_words_that_map_onto_all_eight_values() -> None:
+def test_the_filter_lists_status_words_that_map_onto_all_values() -> None:
     options = filter_options()
-    assert [text for _value, text in options] == list(FOUR_WORDS)
-    assert len({text for _value, text in options}) == 4
+    assert [text for _value, text in options] == list(STATUS_WORDS)
+    assert len({text for _value, text in options}) == 5
     covered = [status for value, _text in options for status in parse_status_filter(value)]
     assert sorted(covered) == sorted(DRAFT_STATUSES)
     values = dict((text, value) for value, text in options)
     assert values["Published"] == "published"
     assert values["Rejected"] == "rejected"
+    assert values["Deleted"] == "deleted"
     assert parse_status_filter(values["Approved"]) == ["approved"]
     assert "in_review" in parse_status_filter(values["Draft"])
     assert parse_status_filter("previewed") == ["previewed"]
@@ -345,9 +347,10 @@ def test_board_filter_has_each_word_once_and_no_raw_status_text(
     select = board[board.index('<select class="lat-select" id="status"') :]
     select = select[: select.index("</select>")]
     texts = re.findall(r">([^<]+)</option>", select)
-    assert texts == ["all", "Draft", "Approved", "Published", "Rejected"]
+    assert texts == ["all", "Draft", "Approved", "Published", "Rejected", "Deleted"]
     assert '<option value="published">Published</option>' in select
     assert '<option value="rejected">Rejected</option>' in select
+    assert '<option value="deleted">Deleted</option>' in select
     draft_value = dict((text, value) for value, text in filter_options())["Draft"]
     assert sorted(draft_value.split(",")) == sorted(
         ["drafting", "in_review", "previewed", "revision_requested", "unpublished"]
@@ -403,6 +406,7 @@ def test_admin_status_counts_are_summed_under_the_four_words(
         "Approved": 1,
         "Published": 0,
         "Rejected": 0,
+        "Deleted": 0,
     }
     page = admin_client.get("/admin").text
     assert page.count("<td>Draft</td>") == 1

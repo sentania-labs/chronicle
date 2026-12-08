@@ -87,7 +87,57 @@ draft, so a restart resumes exactly where it left off) at
   affected `Post` record, and move the draft to `published` or
   `unpublished`. Reconciliation also runs immediately after.
 - **Closed without merging:** move the draft back to `in_review` with a
-  `github`-authored feedback entry saying the PR was closed.
+  `github`-authored feedback entry saying the PR was closed. If the PR was
+  an unpublish PR carrying `delete_pending`, closing it instead clears
+  `delete_pending` and leaves the draft at its pre-delete status so it is
+  editable again.
+
+## Delete and restore
+
+`POST /v1/drafts/{id}/actions/delete` is a UI-reserved action (no feedback
+text required) that moves a post to the `deleted` status without destroying
+its body, frontmatter, images, version history, or feedback log. Source
+submissions are left untouched.
+
+What `delete` does depends on where the post is:
+
+- **Not live on main and no open publish PR** (`drafting`, `in_review`,
+  `revision_requested`, `rejected`, `unpublished`, or `approved` without an
+  open PR): moves immediately to `deleted`. If the post has a built preview,
+  queues a `preview_teardown` job for the builder to remove the symlink and
+  build directory so `/preview/<slug>/` stops serving it (and stops reporting
+  the old preview URL).
+- **Open publish PR (not live on main):** sets `delete_pending: true` on the
+  draft, keeps its status, and queues a `delete` run for the publisher thread
+  to close the PR and delete the branch. Once that succeeds, the post moves
+  to `deleted` and queues preview teardown if needed. If GitHub is
+  unreachable or the PR already merged, `delete_pending` is cleared, nothing
+  else changes, and the failure is recorded in feedback.
+- **Live on main** (`published`, or a revised live post in `drafting`,
+  `in_review`, `revision_requested`, or `approved`): sets
+  `delete_pending: true` and keeps the post's current status. If an open
+  republish PR exists, the publisher closes that PR and deletes its branch
+  first, then opens the unpublish PR. If an ordinary unpublish PR is already
+  open, `delete_pending` attaches to that PR without queuing a second run.
+  When the watcher observes the unpublish PR merge, the post moves to
+  `deleted`, `delete_pending` clears, and preview teardown is queued if
+  needed. If the unpublish run fails or its PR closes without merging,
+  `delete_pending` clears and the post returns to its pre-delete status.
+
+If a `preview`, `publish`, `unpublish`, or `delete` run is already queued or
+building for the post, `delete` is refused with 409. While `delete_pending`
+is true or while the post is in `deleted`, saves, image attach/detach/rename,
+and other draft actions are refused with 409 (for both the UI and consumer
+tokens).
+
+`GET /v1/drafts` with no `status` filter omits `deleted` posts;
+`GET /v1/drafts?status=deleted` lists them. `POST /v1/drafts/{id}/actions/restore`
+moves a `deleted` post back to `drafting` while keeping its pinned `slug`,
+`image_dir`, `url`, and `date` so it publishes back at the same address. If a
+post is restored and a new preview is built before an earlier queued
+`preview_teardown` job finishes, the teardown removes only the old build
+directory and leaves the new preview serving. If a `preview_teardown` job
+fails, the post stays `deleted` and the failure appears on `/admin`.
 
 ## Reconciliation
 
@@ -156,20 +206,23 @@ included. `/healthz` and `/readyz` are the only anonymous routes, forever.
 | `POST /v1/submissions/{id}/claim`, `/discard` | submission lifecycle |
 | `PUT /v1/submissions/{id}` | replace brief, materials, image ids (all required, image ids must exist) while `new` or `claimed`; requires `base_version`, 409 with a diff if stale, 409 `submission_frozen` after that |
 | `POST /v1/drafts` (`blank`, `from_submission`, `from_post`) | new draft; `from_submission` seeds body, title, frontmatter and images from the submission's materials (ADR 018); `from_post` imports a published post from main |
-| `GET /v1/drafts?status=`, `GET /v1/drafts/{id}` | content, version, images, status, `editing` (who has it open in the editor) |
-| `PUT /v1/drafts/{id}` | save; requires `base_version`, 409 with a diff if stale |
+| `GET /v1/drafts?status=`, `GET /v1/drafts/{id}` | content, version, images, status, `delete_pending`, `editing` (who has it open in the editor); omits `deleted` when `status` is omitted (`?status=deleted` lists them) |
+| `PUT /v1/drafts/{id}` | save; requires `base_version`, 409 with a diff if stale, 409 while `delete_pending` or `deleted` |
 | (editor lock, ADR 025) | a `PUT` by another identity while the draft is open in the editor returns 423 |
 | `GET /v1/drafts/{id}/versions`, `/versions/{n}`, `/changes?since=` | history and diffs |
-| `POST /v1/drafts/{id}/actions/{action}` | submit, preview, approve, request_revision, reject, restore, unpublish |
-| `GET /v1/drafts/{id}/status` | status, last run, preview URL, branch, PR URL |
+| `POST /v1/drafts/{id}/actions/{action}` | submit, preview, approve, request_revision, reject, restore, unpublish, delete |
+| `GET /v1/drafts/{id}/status` | status, `delete_pending`, last run, preview URL, branch, PR URL |
 | `POST /v1/images`, `PUT`/`DELETE /v1/drafts/{id}/images/{image_id}` | upload, attach, detach |
 | `GET /v1/posts`, `/posts/{slug}`, `/runs/{id}`, `/runs/{id}/log` | read paths |
 | `GET /v1/events?since={cursor}` | cursor-based event log |
 
-`approve`, `request_revision`, `reject`, `restore`, and `unpublish` are
-reserved for the `ui` token (spec section 11, ADR 004); any other token
-gets a 403 naming the action. `preview`, `approve`, and `unpublish` return
-a `run_id` for the build or GitHub operation behind the action.
+`approve`, `request_revision`, `reject`, `restore`, `unpublish`, and `delete`
+are reserved for the `ui` token (spec section 11, ADR 004); any other token
+gets a 403 naming the action. `preview`, `approve`, `unpublish`, and `delete`
+return a `run_id` when a build, teardown, or GitHub operation is queued
+behind the action. Draft statuses are `drafting`, `in_review`,
+`revision_requested`, `approved`, `published`, `unpublished`, `rejected`, and
+`deleted`.
 
 The editor labels each reserved action for the account that holds the `ui`
 token, because the UI always calls through that token and can therefore
@@ -211,13 +264,16 @@ day. The API's JSON and the records on disk keep their ISO stamps unchanged.
   "discard").
 - **Posts board** (`/content/drafts`): a "New post" button (POST
   `/content/drafts/new`, a blank draft straight into the editor), then work
-  in flight (every status but `published`, newest first, never paged) above
-  a collapsed "Published archive" (newest first, 50 per page, each section
-  with its own count). Filterable by status and searchable by title or slug
-  (`q`, case-insensitive substring); a search, a `published` filter, or a
-  page past the first opens the archive. One card per post (title, slug,
-  last author, updated, an "editing: X" marker while open in the editor, open PR link, preview link, open
-  reconciliation flags).
+  in flight (every status except `published` and `deleted`, newest first,
+  never paged) above a collapsed "Published archive" (newest first, 50 per
+  page, each section with its own count). Filterable by status (including
+  `Deleted` via `?status=deleted`) and searchable by title or slug (`q`,
+  case-insensitive substring); a search, a `published` filter, or a page past
+  the first opens the archive. One card per post (title, slug, last author,
+  updated, an "editing: X" marker while open in the editor, a "Delete
+  pending" badge when a delete is in progress, open PR link, preview link,
+  open reconciliation flags, and a Delete or Restore button with a
+  confirmation prompt).
 - **Editor** (`/content/drafts/{id}`): frontmatter fields, a body textarea
   with a client-side live markdown preview pane (vendored `marked`, see
   [THIRD_PARTY.md](../THIRD_PARTY.md)), image upload and detach, a claim

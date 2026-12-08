@@ -209,6 +209,18 @@ def build_status(admin: AdminServices, services: Services) -> dict[str, Any]:
         row["applicable_resolutions"] = list(APPLICABLE_RESOLUTIONS.get(flag.type, ("ignore",)))
         open_flags.append(row)
 
+    preview_teardown_failures = [
+        {
+            "run_id": run.id,
+            "draft_id": run.draft_id,
+            "slug": run.teardown_slug or (run.result or {}).get("slug") or "",
+            "finished_at": run.finished_at or run.created_at,
+            "error_class": (run.result or {}).get("error_class", "preview_teardown_failed"),
+            "message": (run.result or {}).get("message", ""),
+        }
+        for run in store.failed_preview_teardowns()
+    ]
+
     return {
         "github_app_state": github_app_state(admin),
         "github_app_verified_at": github_app_verified_at(admin),
@@ -230,5 +242,6 @@ def build_status(admin: AdminServices, services: Services) -> dict[str, Any]:
         "watcher_heartbeat": watcher_heartbeat(store.data_dir),
         "reconcile_heartbeat": reconcile_heartbeat(store.data_dir),
         "preview_runs_by_status": preview_run_counts(services),
+        "preview_teardown_failures": preview_teardown_failures,
         "reconcile_flags": open_flags,
     }

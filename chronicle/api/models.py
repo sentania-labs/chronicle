@@ -52,8 +52,9 @@ DRAFT_STATUSES = (
     "published",
     "unpublished",
     "rejected",
+    "deleted",
 )
-RUN_KINDS = ("preview", "publish", "unpublish")
+RUN_KINDS = ("preview", "publish", "unpublish", "delete", "preview_teardown")
 # A run is queued by the api, claimed and moved to building by a builder, and
 # ends succeeded or failed. `requeued` is not a status: a run a crashed
 # builder left behind goes back to `queued`, which is the same state it was
@@ -195,6 +196,16 @@ class Draft(BaseModel):
     # reconciliation's content_drift check compares against post_blob_sha,
     # and republish reads date from here to keep it stable (spec section 9).
     published: dict[str, Any] | None = None
+    # What is currently live on main (post_path, url, date, images,
+    # post_blob_sha): recorded when a publish/republish PR actually merges,
+    # when digest lands a published working record, or when a draft is
+    # imported with `from_post`, and cleared when an unpublish PR merges or
+    # reconciliation marks the post unpublished. Kept separate from
+    # `published` because `_publish` overwrites `published` the moment a
+    # republish PR opens (before it merges), whereas unpublish and republish
+    # stale-image cleanup need what is actually on main. None when not live
+    # or on legacy records written before this field existed.
+    live_published: dict[str, Any] | None = None
     # Suggested social announcements, one optional entry per channel in
     # ANNOUNCEMENT_CHANNELS (ADR 021). Draft-only: never frontmatter, never
     # part of the converted post, never sent anywhere by Chronicle. A record
@@ -204,6 +215,11 @@ class Draft(BaseModel):
     # #71), so a later publish at a different url swaps it rather than
     # adding a second one. None until a publish merge has filled one.
     announcement_link: str | None = None
+    # True while a delete is waiting on GitHub (closing an open publish PR,
+    # running an unpublish PR, or waiting for an unpublish PR to merge). Not
+    # a status: the post keeps its current status until the delete settles,
+    # and edits and other actions are refused with 409 while this is set.
+    delete_pending: bool = False
 
 
 class Version(BaseModel):
@@ -306,6 +322,11 @@ class Run(BaseModel):
     # timeout gets a fresh window rather than failing on the next sweep
     # (ADR 020 amendment). None on a run that has never been requeued.
     requeued_at: str | None = None
+    # A `preview_teardown` run only: the slug and preview run id whose built
+    # output should be removed. Recording the specific preview run id keeps a
+    # late teardown from deleting a newer preview built after a restore.
+    teardown_slug: str | None = None
+    teardown_run_id: str | None = None
 
 
 class WatchEntry(BaseModel):

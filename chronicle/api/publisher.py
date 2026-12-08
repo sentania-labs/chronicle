@@ -19,9 +19,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
+
 from . import convert, lint
 from . import digest as digest_mod
 from .admin_deps import AdminServices, InstallationToken
+from .errors import ApiError
 from .github_client import (
     AppRepoOps,
     GitHubApiError,
@@ -36,6 +39,7 @@ from .store import Store
 log = logging.getLogger("chronicle.api.publisher")
 
 PUBLISHER_ACTOR = "chronicle-publisher"
+PUBLISHER_RUN_KINDS = ("publish", "unpublish", "delete")
 # ADR 022: the stamp itself now lives in convert.py, so store._pin_slug can
 # use the same clock without publisher.py and store.py importing each other.
 PUBLISH_TZ = convert.PUBLISH_TZ
@@ -240,12 +244,11 @@ def _publish(
     # Check for dangling image references before conversion (issue 86).
     _check_missing_image_refs(draft)
 
-    date = (
-        (draft.published or {}).get("date") or draft.frontmatter.get("date") or stamp_publish_date()
-    )
+    prior_record = draft.live_published or draft.published
+    date = (prior_record or {}).get("date") or draft.frontmatter.get("date") or stamp_publish_date()
     stamped_frontmatter = dict(draft.frontmatter)
     stamped_frontmatter.setdefault("date", date)
-    if draft.published:
+    if prior_record:
         stamped_frontmatter["lastmod"] = stamp_publish_date()
     linted_body, lint_warnings = lint.lint_and_normalize_body(draft.body, slug=draft.slug)
     for warning in lint_warnings:
@@ -279,17 +282,27 @@ def _publish(
         )
         images.append({"path": placement.site_path, "url": placement.url})
 
-    # A republish that detached an image since the last publish must delete
-    # its old blob from main, or `record_publish_result` below overwrites
-    # the saved image list and a later unpublish never learns the orphan
-    # needs removing (round C4 review, P2).
-    prior_paths = {image["path"] for image in (draft.published or {}).get("images", [])}
+    # A republish that detached an image since the last merged publish must
+    # delete its old blob from main, or `record_publish_result` below
+    # overwrites the saved image list and a later unpublish never learns the
+    # orphan needs removing (round C4 review, P2). Read from `live_published`
+    # (what is actually on main) rather than an unmerged republish PR's
+    # `draft.published`, falling back to `draft.published` only for legacy live
+    # records written before `live_published` existed.
+    live_record = draft.live_published
+    if live_record is None and store.is_live_on_main(draft):
+        live_record = draft.published
+    prior_paths = (
+        set()
+        if not live_record or live_record.get("kind") == "unpublish"
+        else {image["path"] for image in live_record.get("images", [])}
+    )
     new_paths = {placement.site_path for placement in converted.images}
     for stale_path in sorted(prior_paths - new_paths):
         entries.append({"path": stale_path, "mode": "100644", "type": "blob", "sha": None})
 
     tree_sha = ops.create_tree(base_tree, entries)
-    verb = "update" if draft.published else "publish"
+    verb = "update" if prior_record else "publish"
     commit_sha = ops.create_commit(f"chronicle: {verb} {draft.slug}", tree_sha, [base_sha])
 
     branch = f"post/{draft.slug}"
@@ -299,7 +312,8 @@ def _publish(
     preview_url = None
     if preview_run is not None and preview_run.status == "succeeded":
         result = preview_run.result or {}
-        preview_url = result.get("preview_url")
+        if not result.get("torn_down"):
+            preview_url = result.get("preview_url")
     post_url = store.resolve_run_post_url(preview_run, draft)
 
     watch = _open_or_update_pr(
@@ -338,10 +352,51 @@ def _publish(
     }
 
 
+def _live_unpublish_target(store: Store, draft: Draft) -> dict[str, Any] | None:
+    """The post and image set currently live on main for `draft`.
+
+    Prefers `draft.live_published` (recorded when a publish PR actually merged,
+    on digest, or on `from_post`) so an unmerged republish PR that overwrote
+    `draft.published` cannot poison the delete tree with unmerged images or
+    omit detached images still on main. Falls back to `draft.published` for
+    legacy records written before `live_published` existed, and to
+    `draft.source_post` for legacy `from_post` imports with no `published`
+    dict yet.
+    """
+    if draft.live_published is not None:
+        return draft.live_published
+    if draft.published is not None:
+        return draft.published
+    if draft.source_post is not None:
+        slug = draft.source_post.get("slug") or draft.slug or ""
+        post_path = draft.source_post.get("path") or ""
+        if not post_path:
+            return None
+        date = str(draft.frontmatter.get("date") or "")
+        sha = str(draft.source_post.get("sha") or "")
+        if slug:
+            try:
+                post = store.get_post(slug)
+                date = post.date or date
+                sha = post.sha or sha
+            except ApiError:
+                pass
+        images = store.site_images_for_post(post_path, draft.image_dir or slug)
+        return {
+            "kind": "source_post",
+            "post_path": post_path,
+            "url": convert.post_url(draft, slug),
+            "date": date,
+            "images": images,
+            "post_blob_sha": sha,
+        }
+    return None
+
+
 def _unpublish(
     store: Store, ops: GitHubRepoOps, default_branch: str, draft: Draft, run: Run
 ) -> dict[str, Any]:
-    published = draft.published
+    published = _live_unpublish_target(store, draft)
     if not published:
         raise PublishFailed(
             "not_published", f"draft {draft.id} has no recorded publish to unpublish"
@@ -375,8 +430,11 @@ def _unpublish(
         post_path=published["post_path"],
         url=published["url"],
         date=str(published["date"]),
-        images=[],
-        post_blob_sha="",
+        # Keep the recorded images and blob sha while the unpublish PR is
+        # open: if it is closed without merging and Delete/Unpublish is
+        # retried later, the retry still knows every file on main to remove.
+        images=list(published.get("images", [])),
+        post_blob_sha=str(published.get("post_blob_sha") or ""),
     )
     return {
         "branch": branch,
@@ -386,17 +444,70 @@ def _unpublish(
     }
 
 
+def _delete(
+    store: Store, ops: GitHubRepoOps, default_branch: str, draft: Draft, run: Run
+) -> dict[str, Any]:
+    """Close an open publish/republish PR and delete its branch for a pending
+    delete. If the post is also live on main, open the unpublish PR next."""
+    if not draft.delete_pending:
+        raise PublishFailed("delete_cancelled", f"draft {draft.id} no longer has a delete pending")
+    watch = store.get_watch(draft.id)
+    closed_pr: int | None = None
+    closed_branch: str | None = None
+    if watch is None:
+        if draft.status == "published":
+            raise PublishFailed(
+                "pr_already_merged",
+                f"publish PR for draft {draft.id} already merged",
+            )
+    elif watch.kind == "publish":
+        pr = ops.get_pull(watch.pr_number)
+        if pr.get("merged"):
+            raise PublishFailed(
+                "pr_already_merged",
+                f"publish PR #{watch.pr_number} already merged",
+            )
+        if pr.get("state") == "open":
+            ops.close_pull(watch.pr_number)
+        ops.delete_ref(f"heads/{watch.branch}")
+        store.clear_watch(draft.id, PUBLISHER_ACTOR, f"PR #{watch.pr_number} closed for delete")
+        closed_pr = watch.pr_number
+        closed_branch = watch.branch
+    elif watch.kind == "unpublish":
+        return {
+            "pr_number": watch.pr_number,
+            "pr_url": watch.pr_url,
+            "unpublish_pr_opened": True,
+        }
+
+    # If the post is live on main (a revised post whose republish PR was just
+    # closed), unpublish the live post next.
+    if store.is_live_on_main(draft):
+        unpublish_result = _unpublish(store, ops, default_branch, draft, run)
+        return {
+            **unpublish_result,
+            "closed_pr_number": closed_pr,
+            "unpublish_pr_opened": True,
+        }
+    return {
+        "closed_pr_number": closed_pr,
+        "branch": closed_branch,
+        "unpublish_pr_opened": False,
+    }
+
+
 def recover_stuck_runs(store: Store) -> int:
-    """Put back on the queue any publish/unpublish run a crashed api left mid-flight.
+    """Put back on the queue any publish/unpublish/delete run a crashed api
+    left mid-flight.
 
     No lease directory the way the builder has one (ADR 013): the
-    publisher is the only writer of `publish`/`unpublish` claim state,
-    since this round assumes a single api replica, so "was anyone
+    publisher is the only writer of `publish`/`unpublish`/`delete` claim
+    state, since this round assumes a single api replica, so "was anyone
     building this when the process died" reduces to "is it still marked
     `building`" with no second signal to cross-check.
     """
     recovered = 0
-    for kind in ("publish", "unpublish"):
+    for kind in PUBLISHER_RUN_KINDS:
         for run in store.runs_in_flight(kind):
             store.requeue_run(run.id, PUBLISHER_ACTOR, "publisher restarted mid-run")
             recovered += 1
@@ -405,7 +516,7 @@ def recover_stuck_runs(store: Store) -> int:
 
 def claim_next(store: Store) -> Run | None:
     for entry in store.queued_entries():
-        if entry.get("kind") not in ("publish", "unpublish"):
+        if entry.get("kind") not in PUBLISHER_RUN_KINDS:
             continue
         run = store.get_run(str(entry["run_id"]))
         if run.status == "queued":
@@ -427,8 +538,18 @@ def run_one(store: Store, target: RepoTarget, run: Run) -> Run:
             result = _publish(store, target.ops, target.default_branch, draft, run)
         elif run.kind == "unpublish":
             result = _unpublish(store, target.ops, target.default_branch, draft, run)
+        elif run.kind == "delete":
+            result = _delete(store, target.ops, target.default_branch, draft, run)
         else:  # pragma: no cover - claim_next never hands back another kind
             raise PublishFailed("unknown_run_kind", run.kind)
+    except httpx.HTTPError as exc:
+        log.warning("run %s: GitHub unreachable: %s", run.id, exc)
+        return store.finish_run(
+            run.id,
+            PUBLISHER_ACTOR,
+            succeeded=False,
+            result={"error_class": "github_unreachable", "message": "could not reach GitHub"},
+        )[0]
     except GitHubApiError as exc:
         log.warning("run %s: GitHub call failed: %s", run.id, exc.error_class)
         return store.finish_run(
@@ -437,9 +558,12 @@ def run_one(store: Store, target: RepoTarget, run: Run) -> Run:
     except (PublishFailed, convert.ConversionError) as exc:
         error_class = exc.error_class if isinstance(exc, PublishFailed) else "conversion_failed"
         log.warning("run %s: %s: %s", run.id, error_class, exc)
-        return store.finish_run(
-            run.id, PUBLISHER_ACTOR, succeeded=False, result={"error_class": error_class}
-        )[0]
+        fail_result: dict[str, Any] = {"error_class": error_class}
+        if error_class == "pr_already_merged":
+            fail_result["message"] = (
+                "the publish pull request already merged; click Delete again to unpublish"
+            )
+        return store.finish_run(run.id, PUBLISHER_ACTOR, succeeded=False, result=fail_result)[0]
     return store.finish_run(run.id, PUBLISHER_ACTOR, succeeded=True, result=result)[0]
 
 
@@ -481,7 +605,7 @@ def expire_unclaimed_runs(
     cutoff = current - timedelta(seconds=timeout_seconds)
     expired: list[Run] = []
     for entry in store.queued_entries():
-        if entry.get("kind") not in ("publish", "unpublish"):
+        if entry.get("kind") not in PUBLISHER_RUN_KINDS:
             continue
         run = store.get_run(str(entry["run_id"]))
         waiting_since = run.requeued_at or run.created_at
@@ -564,7 +688,7 @@ def write_heartbeat(store: Store) -> None:
     payload = {
         "last_loop_at": now_stamp(),
         "queue_depth": sum(
-            1 for e in store.queued_entries() if e.get("kind") in ("publish", "unpublish")
+            1 for e in store.queued_entries() if e.get("kind") in PUBLISHER_RUN_KINDS
         ),
     }
     temp = path.with_suffix(".json.tmp")

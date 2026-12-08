@@ -123,9 +123,19 @@ function sanitize(html, resolveImageSrc) {
     return;
   }
   // The CSP's default-src 'self' has no script-src exception for inline
-  // event handlers, so the status filter's auto-submit-on-change lives
-  // here instead of an onchange="" attribute; a plain <select> with no
-  // submit button degrades to doing nothing without this.
+  // event handlers, so both the status filter's auto-submit-on-change and
+  // form confirmation prompts (`data-confirm`) live here instead of inline
+  // attributes.
+  document.addEventListener("submit", function (event) {
+    var target = event.target;
+    if (!target || !target.getAttribute || event.defaultPrevented) {
+      return;
+    }
+    var message = target.getAttribute("data-confirm");
+    if (message && !window.confirm(message)) {
+      event.preventDefault();
+    }
+  });
   var status = document.getElementById("status");
   if (!status || !status.form) {
     return;

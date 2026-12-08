@@ -129,7 +129,10 @@ def preview_is_current(run: Run, draft: Draft) -> bool:
     """Whether `run` (a preview) built the draft's current text. A run with
     `built_text` compares text, so an announcement-only save keeps it
     current; an older run falls back to its `built_version`, and a run with
-    neither predates both fields and counts."""
+    neither predates both fields and counts. A torn-down preview is never
+    current."""
+    if (run.result or {}).get("torn_down"):
+        return False
     if run.built_text is not None:
         return run.built_text == text_fingerprint(draft.frontmatter, draft.body)
     return run.built_version is None or run.built_version == draft.version_no
@@ -780,7 +783,9 @@ class Store:
             )
         return warnings
 
-    def _fill_from_post(self, draft: Draft, slug: str) -> tuple[Draft, list[str]]:
+    def _fill_from_post(
+        self, draft: Draft, slug: str, *, static_dir: str | None = None
+    ) -> tuple[Draft, list[str]]:
         """Populate a new draft from a published post record and its file on main.
 
         The frontmatter allowlist is not enforced with a 422 here the way a
@@ -850,8 +855,54 @@ class Store:
             allowed.get("shareImage"),
         )
         draft.images = images
+        draft.live_published = {
+            "kind": "source_post",
+            "post_path": post.path,
+            "url": convert.post_url(draft, post.slug),
+            "date": post.date,
+            "images": self.site_images_for_post(post.path, draft.image_dir, static_dir=static_dir),
+            "post_blob_sha": post.sha,
+        }
         warnings.extend(image_warnings)
         return draft, warnings
+
+    def site_images_for_post(
+        self, post_path: str, image_dir: str, static_dir: str | None = None
+    ) -> list[dict[str, str]]:
+        """Image files currently on main (in `site_dir`) owned by a post:
+        everything under `<static_dir>/images/<image_dir>/` and, for a page
+        bundle (`index.md`), sibling files beside the post file."""
+        resolved_static = static_dir or digest_mod.read_static_dir_from_state(self.data_dir)
+        site_root = self.site_dir.resolve()
+        results: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        def _add(file_path: Path, url: str) -> None:
+            if not file_path.is_file():
+                return
+            try:
+                rel = file_path.resolve().relative_to(site_root).as_posix()
+            except ValueError:
+                return
+            if rel in seen:
+                return
+            seen.add(rel)
+            results.append({"path": rel, "url": url})
+
+        source_path = self.site_dir / post_path
+        if source_path.name == "index.md" and source_path.parent.is_dir():
+            for p in sorted(source_path.parent.iterdir()):
+                if p.is_file() and p != source_path:
+                    _add(p, p.name)
+
+        for candidate_static in dict.fromkeys((resolved_static, "static")):
+            bundle_dir = self.site_dir / candidate_static / "images" / image_dir
+            if bundle_dir.is_dir():
+                for p in sorted(bundle_dir.iterdir()):
+                    if p.is_file():
+                        _add(p, f"/images/{image_dir}/{p.name}")
+
+        return results
 
     def _referenced_images(
         self, body: str, feature_image: Any, share_image: Any
@@ -962,11 +1013,109 @@ class Store:
             raise ApiError(404, "draft_not_found", f"no draft {draft_id}")
         return Draft.model_validate(self._read_json(path))
 
-    def list_drafts(self, status: str | None = None) -> list[Draft]:
+    def list_drafts(
+        self, status: str | None = None, *, include_deleted: bool = False
+    ) -> list[Draft]:
         # Same race as list_submissions: hold the lock across the index
-        # lookup and the file reads so the list is one snapshot.
+        # lookup and the file reads so the list is one snapshot. With no
+        # explicit status filter, `deleted` posts are omitted unless the caller
+        # asks for them; `?status=deleted` lists them.
         with self._lock:
-            return [self.get_draft(did) for did in self.index.draft_ids(status)]
+            drafts = [self.get_draft(did) for did in self.index.draft_ids(status)]
+            if status is None and not include_deleted:
+                return [draft for draft in drafts if draft.status != "deleted"]
+            return drafts
+
+    def _last_main_states(self, draft_ids: set[str]) -> dict[str, str]:
+        """For each draft id, the last main-branch state (`published`,
+        `unpublished`, or `deleted`) recorded in the event log.
+
+        Tracks `draft.publish_recorded` / `draft.unpublish_recorded` so that a
+        `draft.pr_merged` event whose `to_status` did not change (for example
+        an ordinary unpublish PR merging after a save already moved the draft
+        to `drafting`) still resolves to `unpublished` instead of staying
+        `published`."""
+        if not draft_ids or not self.events_file.exists():
+            return {}
+        states: dict[str, str] = {}
+        last_pr_kind: dict[str, str] = {}
+        with self.events_file.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                payload = json.loads(line)
+                did = payload.get("draft_id")
+                if did not in draft_ids:
+                    continue
+                etype = payload.get("type")
+                to_status = payload.get("to_status")
+                from_status = payload.get("from_status")
+                if etype == "draft.publish_recorded":
+                    last_pr_kind[did] = "publish"
+                elif etype == "draft.unpublish_recorded":
+                    last_pr_kind[did] = "unpublish"
+                if to_status in ("published", "unpublished", "deleted"):
+                    states[did] = to_status
+                elif etype == "draft.pr_merged":
+                    kind = last_pr_kind.get(did)
+                    if kind == "unpublish":
+                        states[did] = "unpublished"
+                    elif kind == "publish":
+                        states[did] = "published"
+                elif from_status == "published":
+                    states[did] = "published"
+        return states
+
+    def live_on_main_ids(self, drafts: list[Draft]) -> set[str]:
+        """Ids among `drafts` that currently correspond to a live post on main.
+
+        A post can be live on main while its draft is in `published`, after
+        editing/previewing moved it to `drafting`, `in_review`,
+        `revision_requested`, or `approved` (with a republish PR open), or
+        when imported from main via `from_post` (`source_post` set, `published`
+        None). A never-merged first publish PR also populates `Draft.published`,
+        and an ordinary unpublish PR can merge while the draft is in `drafting`
+        (leaving `to_status == "drafting"`), so we check `live_published`, the
+        event log, and post records."""
+        live: set[str] = set()
+        ambiguous: list[Draft] = []
+        for draft in drafts:
+            if draft.status == "published":
+                live.add(draft.id)
+            elif draft.status in ("unpublished", "deleted"):
+                continue
+            elif draft.live_published is not None:
+                live.add(draft.id)
+            elif draft.published is None and draft.source_post is None:
+                continue
+            else:
+                ambiguous.append(draft)
+        if not ambiguous:
+            return live
+        states = self._last_main_states({draft.id for draft in ambiguous})
+        for draft in ambiguous:
+            pub = draft.published or {}
+            if (
+                pub.get("kind") == "unpublish"
+                and isinstance(pub.get("pr_number"), int)
+                and self._find_pr_event(draft.id, "merged", pub["pr_number"]) is not None
+            ):
+                continue
+            last_state = states.get(draft.id)
+            if last_state == "published":
+                live.add(draft.id)
+            elif last_state in ("unpublished", "deleted"):
+                continue
+            else:
+                source_slug = (draft.source_post or {}).get("slug") or draft.slug
+                if pub.get("kind") == "digest" or (
+                    source_slug and (self.posts_dir / f"{source_slug}.json").exists()
+                ):
+                    live.add(draft.id)
+        return live
+
+    def is_live_on_main(self, draft: Draft) -> bool:
+        return draft.id in self.live_on_main_ids([draft])
 
     def get_version(self, draft_id: str, version_no: int) -> Version:
         path = self._version_path(draft_id, version_no)
@@ -992,6 +1141,8 @@ class Store:
         `built_version`, or whose version file is gone, falls back to the
         draft's current frontmatter the same way `convert.py` always did.
         """
+        if run is not None and (run.result or {}).get("torn_down"):
+            return None
         built_frontmatter = None
         if run is not None and run.built_version is not None:
             result = run.result or {}
@@ -1056,6 +1207,7 @@ class Store:
         is written.
         """
         body = to_lf(body)
+        self._refuse_if_frozen(draft, "saved")
 
         watch = self.get_watch(draft_id)
         if watch is not None and watch.kind == "publish":
@@ -1298,13 +1450,23 @@ class Store:
         if not draft.frontmatter.get("date"):
             draft.frontmatter = {**draft.frontmatter, "date": convert.stamp_publish_date()}
 
-    def _queue_run(self, draft_id: str, kind: str, approved_version: int | None = None) -> Run:
+    def _queue_run(
+        self,
+        draft_id: str,
+        kind: str,
+        approved_version: int | None = None,
+        *,
+        teardown_slug: str | None = None,
+        teardown_run_id: str | None = None,
+    ) -> Run:
         run = Run(
             id=new_id(),
             draft_id=draft_id,
             kind=kind,
             created_at=now_stamp(),
             approved_version=approved_version,
+            teardown_slug=teardown_slug,
+            teardown_run_id=teardown_run_id,
         )
         self._write_json(self._run_path(run.id), run.model_dump(mode="json"))
         self._write_json(
@@ -1318,16 +1480,68 @@ class Store:
         )
         return run
 
+    def last_succeeded_preview_run(self, draft_id: str) -> Run | None:
+        """The newest succeeded preview run for `draft_id` if it has not been
+        torn down, else None. Queries succeeded preview runs so a failed
+        rebuild does not hide an older preview still serving on disk, and
+        stops at the newest succeeded run so a torn-down preview never falls
+        back to an even older build that `_atomic_swap` already replaced."""
+        for run_id in self.index.succeeded_run_ids(draft_id, "preview"):
+            try:
+                run = self.get_run(run_id)
+            except ApiError:
+                continue
+            if run.status != "succeeded":
+                continue
+            if (run.result or {}).get("torn_down"):
+                return None
+            return run
+        return None
+
+    def _queue_preview_teardown_if_needed(self, draft: Draft) -> Run | None:
+        if not draft.slug:
+            return None
+        preview = self.last_succeeded_preview_run(draft.id)
+        if preview is None:
+            return None
+        return self._queue_run(
+            draft.id,
+            "preview_teardown",
+            teardown_slug=draft.slug,
+            teardown_run_id=preview.id,
+        )
+
+    def _refuse_if_frozen(self, draft: Draft, verb: str) -> None:
+        """409 when a draft has a delete pending or is already `deleted`."""
+        if draft.delete_pending:
+            raise ApiError(
+                409,
+                "delete_pending",
+                f"draft {draft.id} has a delete pending; it cannot be {verb} until the delete"
+                " completes or fails",
+                status=draft.status,
+                delete_pending=True,
+            )
+        if draft.status == "deleted":
+            raise ApiError(
+                409,
+                "draft_deleted",
+                f"draft {draft.id} is deleted; restore it before it can be {verb}",
+                status=draft.status,
+            )
+
     def _refuse_while_publishing(self, draft: Draft, verb: str) -> None:
-        """409 `publish_run_in_progress` while a publish or unpublish run is
-        queued or building for `draft`. Everything the run converts or removes
-        (the text, and the attached image set) must stay what it was queued
-        against until it has opened its PR or failed, so `save_draft`,
-        `attach_image` and `detach_image` all ask this first."""
+        """409 `publish_run_in_progress` while a publish, unpublish, or delete
+        run is queued or building for `draft`. Everything the run converts or
+        removes (the text, and the attached image set) must stay what it was
+        queued against until it has opened its PR or failed, so `save_draft`,
+        `attach_image`, `detach_image`, and `rename_image` all ask this first."""
         running = self.active_publish_run(draft.id)
         if running is not None:
             if running.kind == "unpublish":
                 reason = f"draft {draft.id} has an unpublish run {running.status}"
+            elif running.kind == "delete":
+                reason = f"draft {draft.id} has a delete run {running.status}"
             else:
                 reason = (
                     f"draft {draft.id} was approved at version"
@@ -1344,25 +1558,9 @@ class Store:
                 approved_version=running.approved_version,
             )
 
-    def active_publish_run(self, draft_id: str) -> Run | None:
-        """The draft's publish or unpublish run while it is queued or building,
-        else None.
-
-        This is the window between `approve` (or `unpublish`) and the run's PR
-        existing, where `get_watch` is still None: neither an open PR nor a
-        finished run says the draft is being published, but it is. An
-        unpublish run counts for the same reason: it removes the post as the
-        draft stands when it is claimed (issue 43).
-
-        Answered from the durable files, never the index (ADR 006): a run whose
-        approval wrote its files but died before the index update is still in
-        flight, and this is a safety gate. A queue entry lives from `_queue_run`
-        until `finish_run`, so the queue (which holds only unfinished runs) is
-        the cheap way to find candidates; the run record then decides, since a
-        crash between `finish_run`'s record write and its unlink leaves a
-        finished run with an entry."""
+    def _active_run_of_kinds(self, draft_id: str, kinds: tuple[str, ...]) -> Run | None:
         for entry in self.queued_entries():
-            if entry.get("kind") not in ("publish", "unpublish"):
+            if entry.get("kind") not in kinds:
                 continue
             if entry.get("draft_id") != draft_id:
                 continue
@@ -1373,6 +1571,56 @@ class Store:
             if run.status in ("queued", "building"):
                 return run
         return None
+
+    def active_publish_run(self, draft_id: str) -> Run | None:
+        """The draft's publish, unpublish, or delete run while it is queued or
+        building, else None.
+
+        This is the window between `approve` (or `unpublish` / `delete`) and
+        the run's PR existing, where `get_watch` is still None: neither an open
+        PR nor a finished run says the draft is being published, but it is. An
+        unpublish run counts for the same reason: it removes the post as the
+        draft stands when it is claimed (issue 43).
+
+        Answered from the durable files, never the index (ADR 006): a run whose
+        approval wrote its files but died before the index update is still in
+        flight, and this is a safety gate. A queue entry lives from `_queue_run`
+        until `finish_run`, so the queue (which holds only unfinished runs) is
+        the cheap way to find candidates; the run record then decides, since a
+        crash between `finish_run`'s record write and its unlink leaves a
+        finished run with an entry."""
+        return self._active_run_of_kinds(draft_id, ("publish", "unpublish", "delete"))
+
+    def active_draft_run(self, draft_id: str) -> Run | None:
+        """Any `preview`, `publish`, `unpublish`, or `delete` run currently
+        queued or building for `draft_id`, else None. Excludes
+        `preview_teardown`, which never blocks Restore, saves, or actions."""
+        return self._active_run_of_kinds(draft_id, ("preview", "publish", "unpublish", "delete"))
+
+    def failed_preview_teardowns(self) -> list[Run]:
+        """Failed `preview_teardown` runs whose draft has not since completed a
+        newer `preview_teardown` run, for the admin status page."""
+        failed: list[Run] = []
+        for run_id in self.index.run_ids_with_status("failed", "preview_teardown"):
+            try:
+                run = self.get_run(run_id)
+            except ApiError:
+                continue
+            if run.status != "failed":
+                continue
+            succeeded_ids = self.index.succeeded_run_ids(run.draft_id, "preview_teardown")
+            newer_success = False
+            for sid in succeeded_ids:
+                try:
+                    other = self.get_run(sid)
+                except ApiError:
+                    continue
+                if other.created_at >= run.created_at and other.id != run.id:
+                    newer_success = True
+                    break
+            if not newer_success:
+                failed.append(run)
+        return failed
 
     @locked
     def act_on_draft(
@@ -1435,6 +1683,18 @@ class Store:
     ) -> tuple[Draft, Run | None]:
         draft = self.get_draft(draft_id)
         transition = resolve_draft(draft.status, action, actor_is_ui)
+        if draft.delete_pending:
+            raise ApiError(
+                409,
+                "delete_pending",
+                f"draft {draft_id} has a delete pending; it cannot {action} until the delete"
+                " completes or fails",
+                status=draft.status,
+                action=action,
+                delete_pending=True,
+            )
+        if action == "delete":
+            return self._delete_draft_unlocked(draft, actor)
         if action == "approve" and draft.status == "approved":
             # A re-approve after a failed publish run, or simply approving
             # again: only safe when there is nothing already in flight for
@@ -1498,6 +1758,65 @@ class Store:
             to_status=draft.status,
         )
         self._commit(f"draft {draft_id}: {action} by {actor}", actor)
+        self.index.upsert_draft(draft)
+        if run is not None:
+            self.index.upsert_run(run)
+        return draft, run
+
+    def _delete_draft_unlocked(self, draft: Draft, actor: str) -> tuple[Draft, Run | None]:
+        """Run the `delete` action under the store lock.
+
+        Four paths depending on whether a PR is open or the post is live on
+        main:
+        - Ordinary unpublish PR already open: set `delete_pending` against it,
+          queue no second run.
+        - Publish (or republish) PR open: set `delete_pending` and queue a
+          `delete` run for the publisher (closes the PR, deletes the branch,
+          then either moves to `deleted` or opens the unpublish PR if live).
+        - Live on main with no open PR (`published`, or revised into a working
+          status): set `delete_pending` and queue an `unpublish` run.
+        - Not live and no open publish PR: move to `deleted` immediately and
+          queue a `preview_teardown` run for the builder if a preview exists.
+        """
+        running = self.active_draft_run(draft.id)
+        if running is not None:
+            raise ApiError(
+                409,
+                "run_in_progress",
+                f"draft {draft.id} has a {running.kind} run {running.status}; "
+                "it cannot be deleted until the run finishes",
+                run_id=running.id,
+                run_kind=running.kind,
+            )
+
+        from_status = draft.status
+        watch = self.get_watch(draft.id)
+        live = self.is_live_on_main(draft)
+        run: Run | None = None
+
+        if watch is not None and watch.kind == "unpublish":
+            draft.delete_pending = True
+        elif watch is not None and watch.kind == "publish":
+            draft.delete_pending = True
+            run = self._queue_run(draft.id, "delete")
+        elif live:
+            draft.delete_pending = True
+            run = self._queue_run(draft.id, "unpublish")
+        else:
+            draft.status = "deleted"
+            draft.delete_pending = False
+            run = self._queue_preview_teardown_if_needed(draft)
+
+        draft.updated_at = now_stamp()
+        self._write_json(self._draft_path(draft.id), draft.model_dump(mode="json"))
+        self._append_event(
+            type="draft.delete",
+            actor=actor,
+            draft_id=draft.id,
+            from_status=from_status,
+            to_status=draft.status,
+        )
+        self._commit(f"draft {draft.id}: delete by {actor}", actor)
         self.index.upsert_draft(draft)
         if run is not None:
             self.index.upsert_run(run)
@@ -1582,6 +1901,9 @@ class Store:
         can have named it anything, and the editor would otherwise insert text
         that does not parse.
         """
+        draft = self.get_draft(draft_id)
+        self._refuse_if_frozen(draft, "given a new image")
+        self._refuse_while_publishing(draft, "given a new image")
         record, created = self._put_image_unlocked(raw, filename)
         try:
             if role == "inline" and not is_plain_filename(record.filename):
@@ -1592,7 +1914,6 @@ class Store:
                     "reference cannot carry (spaces, parentheses or other punctuation); "
                     "attach it as the feature image, or upload a different copy",
                 )
-            draft = self.get_draft(draft_id)
             derived: str | None = None
             if self._would_collide(draft, record.image_id, record.filename):
                 derived = self._unique_filename(draft, record.image_id, record.filename)
@@ -1676,6 +1997,7 @@ class Store:
                 422, "image_role_unknown", f"role must be one of {', '.join(IMAGE_ROLES)}"
             )
         draft = self.get_draft(draft_id)
+        self._refuse_if_frozen(draft, "given a new image")
         self._refuse_while_publishing(draft, "given a new image")
         image = self.get_image(image_id)
         target_filename = override_filename or image.filename
@@ -1716,6 +2038,7 @@ class Store:
     @locked
     def detach_image(self, draft_id: str, image_id: str, actor: str) -> Draft:
         draft = self.get_draft(draft_id)
+        self._refuse_if_frozen(draft, "have an image detached")
         self._refuse_while_publishing(draft, "have an image detached")
         remaining = [item for item in draft.images if item.image_id != image_id]
         if len(remaining) == len(draft.images):
@@ -1746,6 +2069,7 @@ class Store:
         applied correctly (issue 86 review, P1).
         """
         draft = self.get_draft(draft_id)
+        self._refuse_if_frozen(draft, "have an image renamed")
         self._refuse_while_publishing(draft, "have an image renamed")
         old_item = next((item for item in draft.images if item.image_id == image_id), None)
         if old_item is None:
@@ -1957,6 +2281,7 @@ class Store:
         run.finished_at = now_stamp()
 
         draft: Draft | None = None
+        teardown_run: Run | None = None
         stale = False
         if not succeeded and run.kind == "publish":
             current = self.get_draft(run.draft_id)
@@ -1986,9 +2311,27 @@ class Store:
                     )
                 )
         if not succeeded and run.kind == "unpublish":
-            # No status change: the draft is still `published`. This entry is
-            # how its author learns the unpublish never happened.
             current = self.get_draft(run.draft_id)
+            if current.delete_pending:
+                current.delete_pending = False
+                current.updated_at = run.finished_at
+                self._write_json(self._draft_path(current.id), current.model_dump(mode="json"))
+                self._append_event(
+                    type="draft.delete_failed",
+                    actor=actor,
+                    draft_id=current.id,
+                    from_status=current.status,
+                    to_status=current.status,
+                )
+                self.index.upsert_draft(current)
+                draft = current
+                failure_text = _run_failure_text(
+                    "Delete (unpublish)", "delete again to retry", result
+                )
+            else:
+                # No status change: the draft is still `published`. This entry is
+                # how its author learns the unpublish never happened.
+                failure_text = _run_failure_text("Unpublish", "unpublish again to retry", result)
             self._append_feedback(
                 FeedbackEntry(
                     draft_id=current.id,
@@ -1996,9 +2339,62 @@ class Store:
                     created_at=run.finished_at,
                     action="unpublish_failed",
                     version_no=current.version_no,
-                    text=_run_failure_text("Unpublish", "unpublish again to retry", result),
+                    text=failure_text,
                 )
             )
+        if run.kind == "delete":
+            current = self.get_draft(run.draft_id)
+            if succeeded:
+                if not result.get("unpublish_pr_opened"):
+                    from_status = current.status
+                    current.status = "deleted"
+                    current.delete_pending = False
+                    current.updated_at = run.finished_at
+                    self._write_json(self._draft_path(current.id), current.model_dump(mode="json"))
+                    self._append_event(
+                        type="draft.deleted",
+                        actor=actor,
+                        draft_id=current.id,
+                        from_status=from_status,
+                        to_status=current.status,
+                    )
+                    teardown_run = self._queue_preview_teardown_if_needed(current)
+                    self.index.upsert_draft(current)
+                    draft = current
+            else:
+                if current.delete_pending:
+                    current.delete_pending = False
+                    current.updated_at = run.finished_at
+                    self._write_json(self._draft_path(current.id), current.model_dump(mode="json"))
+                    self._append_event(
+                        type="draft.delete_failed",
+                        actor=actor,
+                        draft_id=current.id,
+                        from_status=current.status,
+                        to_status=current.status,
+                    )
+                    self.index.upsert_draft(current)
+                    draft = current
+                self._append_feedback(
+                    FeedbackEntry(
+                        draft_id=current.id,
+                        author="chronicle",
+                        created_at=run.finished_at,
+                        action="delete_failed",
+                        version_no=current.version_no,
+                        text=_run_failure_text("Delete", "delete again to retry", result),
+                    )
+                )
+        if succeeded and run.kind == "preview_teardown" and run.teardown_run_id:
+            try:
+                old_preview = self.get_run(run.teardown_run_id)
+            except ApiError:
+                old_preview = None
+            if old_preview is not None:
+                old_preview.result = {**(old_preview.result or {}), "torn_down": True}
+                self._write_json(
+                    self._run_path(old_preview.id), old_preview.model_dump(mode="json")
+                )
         if succeeded and run.kind == "preview":
             current = self.get_draft(run.draft_id)
             if not preview_is_current(run, current):
@@ -2035,6 +2431,8 @@ class Store:
         )
         self._commit(f"run {run_id}: {run.status}", actor)
         self.index.upsert_run(run)
+        if teardown_run is not None:
+            self.index.upsert_run(teardown_run)
         return run, draft
 
     @locked
@@ -2214,7 +2612,7 @@ class Store:
                 continue
             draft = Draft(id=new_id(), created_at=now_stamp(), updated_at=now_stamp())
             try:
-                draft, _warnings = self._fill_from_post(draft, post.slug)
+                draft, _warnings = self._fill_from_post(draft, post.slug, static_dir=static_dir)
             except ApiError as exc:
                 log.warning(
                     "digest: skipping published-record import for post %r: %s",
@@ -2224,6 +2622,7 @@ class Store:
                 continue
             draft.status = "published"
             placed = convert.placements(draft, draft.image_dir or post.slug, static_images_dir)
+            site_images = (draft.live_published or {}).get("images") or []
             draft.published = {
                 "kind": "digest",
                 "branch": None,
@@ -2235,6 +2634,10 @@ class Store:
                 "date": post.date,
                 "images": [{"path": p.site_path, "url": p.url} for p in placed],
                 "post_blob_sha": post.sha,
+            }
+            draft.live_published = {
+                **draft.published,
+                "images": site_images if site_images else draft.published["images"],
             }
             self._write_json(self._draft_path(draft.id), draft.model_dump(mode="json"))
             self._append_event(
@@ -2285,6 +2688,14 @@ class Store:
         draft = self.get_draft(draft_id)
         if not draft.frontmatter.get("date"):
             draft.frontmatter = {**draft.frontmatter, "date": date}
+        if (
+            draft.live_published is None
+            and draft.published is not None
+            and self.is_live_on_main(draft)
+        ):
+            # Preserve a legacy live record before overwriting `draft.published`
+            # with a newly opened republish or unpublish PR.
+            draft.live_published = dict(draft.published)
         draft.published = {
             "kind": kind,
             "branch": branch,
@@ -2451,17 +2862,23 @@ class Store:
 
     @locked
     def observe_pr_outcome(
-        self, draft_id: str, event: str, pr_number: int, actor: str = "github"
+        self,
+        draft_id: str,
+        event: str,
+        pr_number: int,
+        actor: str = "github",
+        *,
+        watch_kind: str | None = None,
     ) -> Draft:
         """A Chronicle-opened PR merged or closed (spec section 9's merge watch).
 
         `event` is `"merged"` or `"closed"`; `resolve_watch` decides the
-        status change from the draft's current status, and a status this
-        table has no entry for (a draft revised again while its PR was
-        still open) is left exactly as it is. A close without a merge also
-        gets a `github`-authored feedback entry, the same record shape a
-        `request_revision` or `reject` writes, so it shows up in the
-        draft's history the same way.
+        status change from the draft's current status (checking `delete_pending`
+        first on an unpublish PR), and a status this table has no entry for (a
+        draft revised again while its PR was still open) is left exactly as it
+        is. A close without a merge also gets a `github`-authored feedback
+        entry, the same record shape a `request_revision` or `reject` writes,
+        so it shows up in the draft's history the same way.
 
         Idempotent end to end (issue 60 finding 1): a retry that reaches
         this method again, whether an earlier attempt got as far as
@@ -2482,11 +2899,21 @@ class Store:
         """
         draft = self.get_draft(draft_id)
         existing_event = self._find_pr_event(draft_id, event, pr_number)
+        is_delete_watch = draft.delete_pending and watch_kind != "publish"
         if existing_event is not None:
             to_status = existing_event.to_status or draft.status
-        else:
-            transition = resolve_watch(draft.status, event)
+            clear_delete_pending = draft.delete_pending
+        elif watch_kind == "publish" and draft.delete_pending:
+            # A publish PR merged or closed before a queued delete run got to
+            # close it: let the publish PR outcome land normally and clear
+            # `delete_pending` so the post is never marked `deleted` while live.
+            transition = resolve_watch(draft.status, event, delete_pending=False)
             to_status = transition.to_status if transition is not None else draft.status
+            clear_delete_pending = True
+        else:
+            transition = resolve_watch(draft.status, event, delete_pending=is_delete_watch)
+            to_status = transition.to_status if transition is not None else draft.status
+            clear_delete_pending = is_delete_watch
 
         if event == "closed" and self._find_pr_closed_feedback(draft_id, pr_number) is None:
             # Spec section 9: the feedback entry is authored `github`, not
@@ -2515,13 +2942,50 @@ class Store:
                 pr_number=pr_number,
             )
 
-        if draft.status != to_status:
+        effective_kind = watch_kind
+        if effective_kind is None and draft.published is not None:
+            if draft.published.get("pr_number") == pr_number:
+                effective_kind = draft.published.get("kind")
+            elif to_status == "published":
+                effective_kind = "publish"
+            elif to_status in ("unpublished", "deleted"):
+                effective_kind = "unpublish"
+
+        update_live = False
+        new_live_published = draft.live_published
+        if event == "merged":
+            if (
+                effective_kind == "publish"
+                and draft.published is not None
+                and draft.published.get("kind") == "publish"
+            ):
+                new_live_published = dict(draft.published)
+                update_live = draft.live_published != new_live_published
+            elif effective_kind == "unpublish" and draft.live_published is not None:
+                new_live_published = None
+                update_live = True
+
+        teardown_run: Run | None = None
+        if (
+            draft.status != to_status
+            or (clear_delete_pending and draft.delete_pending)
+            or update_live
+        ):
+            moving_to_deleted = to_status == "deleted" and draft.status != "deleted"
             draft.status = to_status
+            if clear_delete_pending:
+                draft.delete_pending = False
+            if update_live:
+                draft.live_published = new_live_published
             draft.updated_at = now_stamp()
             self._write_json(self._draft_path(draft_id), draft.model_dump(mode="json"))
+            if moving_to_deleted:
+                teardown_run = self._queue_preview_teardown_if_needed(draft)
 
         self._commit(f"draft {draft_id}: PR #{pr_number} {event}", actor)
         self.index.upsert_draft(draft)
+        if teardown_run is not None:
+            self.index.upsert_run(teardown_run)
         return draft
 
     @locked
@@ -2764,6 +3228,10 @@ class Store:
             draft = self.get_draft(flag.draft_id)
             from_status = draft.status
             draft.status = new_status
+            if new_status == "unpublished":
+                draft.live_published = None
+            elif new_status == "published" and draft.live_published is None and draft.published:
+                draft.live_published = dict(draft.published)
             draft.updated_at = now_stamp()
             self._write_json(self._draft_path(draft.id), draft.model_dump(mode="json"))
             self._append_event(

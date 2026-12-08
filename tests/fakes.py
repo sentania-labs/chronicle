@@ -11,8 +11,9 @@ from typing import Any
 
 
 class FakeRepoOps:
-    def __init__(self, default_branch: str = "main") -> None:
+    def __init__(self, default_branch: str = "main", *, strict_tree: bool = False) -> None:
         self.default_branch = default_branch
+        self.strict_tree = strict_tree
         self.calls: list[str] = []
         self._counter = 0
         self.refs: dict[str, str] = {f"heads/{default_branch}": "base-commit-1"}
@@ -21,6 +22,11 @@ class FakeRepoOps:
         }
         self.trees: dict[str, list[dict[str, Any]]] = {"base-tree-1": []}
         self.blobs: dict[str, str] = {}
+        # Paths currently present on `default_branch`, updated when `merge()`
+        # lands a PR. When `strict_tree=True`, `create_tree` rejects any delete
+        # entry (`sha=None`) whose path is not in `main_files`, matching the
+        # GitHub git data API's 422 response.
+        self.main_files: set[str] = set()
         # Test-only: what `get_contents` returns, keyed by path: a string is
         # a file's base64 `content`, a dict is returned as is (a submodule
         # entry, `{"type": "submodule", "sha": ...}`).
@@ -55,6 +61,7 @@ class FakeRepoOps:
         self.refs[ref] = sha
 
     def delete_ref(self, ref: str) -> None:
+        self._maybe_fail("delete_ref")
         self.calls.append("delete_ref")
         self.refs.pop(ref, None)
 
@@ -79,7 +86,17 @@ class FakeRepoOps:
         return sha
 
     def create_tree(self, base_tree: str, entries: list[dict[str, Any]]) -> str:
+        self._maybe_fail("create_tree")
         self.calls.append("create_tree")
+        if self.strict_tree:
+            for entry in entries:
+                if entry.get("sha") is None and entry["path"] not in self.main_files:
+                    from chronicle.api.github_client import GitHubApiError
+
+                    raise GitHubApiError(
+                        "create_tree_failed",
+                        f"path {entry['path']!r} is not in base tree {base_tree}",
+                    )
         sha = self._sha("tree")
         self.trees[sha] = entries
         return sha
@@ -108,6 +125,7 @@ class FakeRepoOps:
         return pr
 
     def get_pull(self, number: int) -> dict[str, Any]:
+        self._maybe_fail("get_pull")
         self.calls.append("get_pull")
         return self.pulls[number]
 
@@ -122,11 +140,32 @@ class FakeRepoOps:
         self.pulls[number]["body"] = body
         return self.pulls[number]
 
+    def close_pull(self, number: int) -> dict[str, Any]:
+        self._maybe_fail("close_pull")
+        self.calls.append("close_pull")
+        pr = self.pulls[number]
+        if pr.get("merged"):
+            from chronicle.api.github_client import GitHubApiError
+
+            raise GitHubApiError("close_pull_failed", f"PR #{number} is already merged")
+        pr["state"] = "closed"
+        return pr
+
     # Test-only helpers, not part of GitHubRepoOps.
 
     def merge(self, number: int) -> None:
-        self.pulls[number]["state"] = "closed"
-        self.pulls[number]["merged"] = True
+        pr = self.pulls[number]
+        pr["state"] = "closed"
+        pr["merged"] = True
+        head_ref = f"heads/{pr['head']['ref']}"
+        commit_sha = self.refs.get(head_ref)
+        if commit_sha and commit_sha in self.commits:
+            tree_sha = self.commits[commit_sha]["tree"]["sha"]
+            for entry in self.trees.get(tree_sha, []):
+                if entry.get("sha") is None:
+                    self.main_files.discard(entry["path"])
+                else:
+                    self.main_files.add(entry["path"])
 
     def close_unmerged(self, number: int) -> None:
         self.pulls[number]["state"] = "closed"

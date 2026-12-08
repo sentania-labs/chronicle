@@ -20,7 +20,7 @@ from urllib.parse import quote
 from . import ui_chrome
 from .editor_lease import HEARTBEAT_SECONDS
 from .pagination import Page
-from .ui_actions import DISABLED, Offer, offers_for
+from .ui_actions import DISABLED, Offer, delete_confirm_message, offers_for
 from .ui_chrome import badge
 from .ui_status import (
     Detail,
@@ -425,6 +425,49 @@ def _flag_badges(flags: list[dict[str, Any]]) -> str:
     return "".join(badge(f"flag: {f['type']}", "warn") for f in flags)
 
 
+def _card_actions(
+    draft: dict[str, Any],
+    *,
+    live_on_main: bool,
+    publish_pr_open: bool,
+    run_in_flight: bool,
+) -> str:
+    draft_id = escape(draft["id"])
+    status = draft["status"]
+    delete_pending = bool(draft.get("delete_pending"))
+    if status == "deleted":
+        return (
+            '<div class="chr-card-actions">'
+            f'<form method="post" action="/content/drafts/{draft_id}/actions/restore" class="inline">'
+            '<button type="submit" class="lat-btn">Restore</button></form></div>'
+        )
+    if delete_pending:
+        return (
+            '<div class="chr-card-actions">'
+            '<button type="button" class="lat-btn lat-btn--danger" disabled '
+            'title="Delete pending">Delete</button></div>'
+        )
+    if status == "previewed":
+        return ""
+    if run_in_flight:
+        return (
+            '<div class="chr-card-actions">'
+            '<button type="button" class="lat-btn lat-btn--danger" disabled '
+            'title="Run in progress">Delete</button></div>'
+        )
+    confirm = delete_confirm_message(
+        live_on_main=live_on_main or status == "published",
+        publish_pr_open=publish_pr_open,
+    )
+    return (
+        '<div class="chr-card-actions">'
+        f'<form method="post" action="/content/drafts/{draft_id}/actions/delete" '
+        f'class="inline" data-confirm="{escape(confirm)}">'
+        '<input type="hidden" name="next" value="/content/drafts">'
+        '<button type="submit" class="lat-btn lat-btn--danger">Delete</button></form></div>'
+    )
+
+
 def _draft_card(
     draft: dict[str, Any],
     last_author: str,
@@ -432,6 +475,10 @@ def _draft_card(
     flags: list[dict[str, Any]],
     came_back: bool,
     editing: str | None = None,
+    *,
+    live_on_main: bool = False,
+    publish_pr_open: bool = False,
+    run_in_flight: bool = False,
 ) -> str:
     published = draft.get("published") or {}
     pr_link = (
@@ -457,14 +504,22 @@ def _draft_card(
     )
     # A live editor lease (issue #64): someone has this draft open right now.
     editing_badge = badge(f"editing: {editing}", "warn") if editing else ""
+    delete_pending = bool(draft.get("delete_pending"))
+    actions_html = _card_actions(
+        draft,
+        live_on_main=live_on_main,
+        publish_pr_open=publish_pr_open,
+        run_in_flight=run_in_flight,
+    )
     return f"""
 <div class="lat-card card">
 <div class="chr-card-head">
 <h3 class="subhead"><a href="/content/drafts/{escape(draft["id"])}">{escape(draft["title"] or "(untitled)")}</a></h3>
 {badge(status_label(draft["status"]), status_tone(draft["status"]))}
-{_detail_badges(status_details(draft["status"], came_back=came_back))}
+{_detail_badges(status_details(draft["status"], came_back=came_back, delete_pending=delete_pending))}
 {_flag_badges(flags)}
 {editing_badge}
+{actions_html}
 </div>
 <p class="muted">slug: {escape(draft["slug"] or "-")} |
 author: {escape(last_author)} | updated: {escape(local_time(draft["updated_at"]))}</p>
@@ -482,6 +537,9 @@ def _cards(rows: list[dict[str, Any]]) -> str:
             row["flags"],
             row["came_back"],
             row.get("editing"),
+            live_on_main=bool(row.get("live_on_main")),
+            publish_pr_open=bool(row.get("publish_pr_open")),
+            run_in_flight=bool(row.get("run_in_flight")),
         )
         for row in rows
     )
@@ -505,7 +563,10 @@ def drafts_board_page(
     # A search, a status filter of `published`, or a page past the first all
     # mean the visitor is looking for something in the archive, so it opens.
     archive_open = " open" if (q or status_filter == "published" or archive.page > 1) else ""
-    active_html = _cards(active) or '<p class="lat-banner">nothing in flight.</p>'
+    showing_deleted = parse_status_filter(status_filter) == ["deleted"]
+    active_heading = f"Deleted ({len(active)})" if showing_deleted else f"In flight ({len(active)})"
+    empty_active = "no deleted posts." if showing_deleted else "nothing in flight."
+    active_html = _cards(active) or f'<p class="lat-banner">{empty_active}</p>'
     archive_html = _cards(archive.items) or '<p class="lat-banner">no published posts.</p>'
     body = f"""
 <form method="post" action="/content/drafts/new">
@@ -522,7 +583,7 @@ def drafts_board_page(
 </div>
 <button type="submit" class="lat-btn">Filter</button>
 </form>
-<h2>In flight ({len(active)})</h2>
+<h2>{active_heading}</h2>
 <div class="chr-cards">{active_html}</div>
 <details id="published"{archive_open}>
 <summary>Published archive ({archive.total})</summary>
@@ -688,20 +749,26 @@ def _offer_button(draft_id: str, offer: Offer) -> str:
     reserved = ' <span class="reserved">(editor only)</span>' if offer.reserved else ""
     action_url = f"/content/drafts/{escape(draft_id)}/actions/{offer.action}"
     # Lattice allows one primary per screen; `offers_for` marks at most one.
-    css = "lat-btn lat-btn--primary" if offer.primary else "lat-btn"
+    if offer.danger:
+        css = "lat-btn lat-btn--danger"
+    elif offer.primary:
+        css = "lat-btn lat-btn--primary"
+    else:
+        css = "lat-btn"
+    confirm_attr = f' data-confirm="{escape(offer.confirm)}"' if offer.confirm else ""
     # Steps the click runs beyond the action itself (a revise before a
     # preview, a submit before an approve) are said out loud, not hidden.
     staged = [STAGE_HINTS.get(step, step) for step in offer.steps[:-1]]
     hint = f' <small class="offer-reason">{escape("; ".join(staged))}</small>' if staged else ""
     if offer.feedback_required:
         return (
-            f'<form method="post" action="{action_url}" class="action-form">'
+            f'<form method="post" action="{action_url}" class="action-form"{confirm_attr}>'
             f'<label class="lat-label">{escape(offer.label)}{reserved}</label>'
             '<textarea class="lat-textarea" name="feedback" required placeholder="feedback text (required)"></textarea>'
             f'<button type="submit" class="{css}">{escape(offer.label)}</button></form>'
         )
     return (
-        f'<form method="post" action="{action_url}" class="action-form">'
+        f'<form method="post" action="{action_url}" class="action-form"{confirm_attr}>'
         f'<button type="submit" class="{css} offer-{escape(offer.action)}">'
         f"{escape(offer.label)}{reserved}</button>{hint}</form>"
     )
@@ -925,16 +992,26 @@ def _image_upload_form(draft_id: str, images: list[dict[str, Any]]) -> str:
 
 
 def _save_control(
-    publish_run_active: bool, publish_pr_open: bool, locked_by: str | None = None
+    publish_run_active: bool,
+    publish_pr_open: bool,
+    locked_by: str | None = None,
+    *,
+    delete_pending: bool = False,
+    is_deleted: bool = False,
 ) -> str:
     """The Save button, or the reason it is not offered. `Store.save_draft`
-    refuses while a publish run is queued or building and while a publish PR is
-    open (both 409), so the button is disabled with the reason beside it rather
-    than rendered to fail on click. It is a `data-refresh` region so a swap after
-    an upload or a save keeps it true; `data-locked` carries the reason for
-    `editor.js`, which must refuse Ctrl+S the same way."""
+    refuses while a delete is pending, while deleted, while a publish run is
+    queued or building, and while a publish PR is open (all 409), so the
+    button is disabled with the reason beside it rather than rendered to fail
+    on click. It is a `data-refresh` region so a swap after an upload or a
+    save keeps it true; `data-locked` carries the reason for `editor.js`,
+    which must refuse Ctrl+S the same way."""
     reason = (
-        f"{locked_by} has this draft open, so saving is refused until they close it."
+        "A delete is pending, so saving is refused until it completes or fails."
+        if delete_pending
+        else "This post is deleted; restore it before saving."
+        if is_deleted
+        else f"{locked_by} has this draft open, so saving is refused until they close it."
         if locked_by
         else "A publish run is in progress, so saving is refused until it finishes."
         if publish_run_active
@@ -971,6 +1048,9 @@ def editor_page(
     publish_pr_open: bool = False,
     publish_run_active: bool = False,
     unpublish_pr_open: bool = False,
+    delete_pending: bool = False,
+    run_in_flight: bool = False,
+    live_on_main: bool = False,
     locked_by: str | None = None,
     locked_since: str | None = None,
     lease_page: str = "",
@@ -978,6 +1058,7 @@ def editor_page(
     notice_kind: str = "error",
 ) -> str:
     draft_id = escape(draft["id"])
+    is_deleted = draft["status"] == "deleted"
     # Another identity has this draft open (issue #64): the page is
     # read-only until their lease lapses; `editor.js`'s heartbeat reloads it.
     lock_notice = (
@@ -987,10 +1068,22 @@ def editor_page(
         if locked_by
         else ""
     )
+    delete_pending_notice = (
+        f'<p id="delete-pending-notice" data-refresh class="notice conflict {ui_chrome.banner_class("warn")}">'
+        "Delete pending: this post cannot be edited until the pending delete completes or fails.</p>"
+        if delete_pending
+        else '<p id="delete-pending-notice" data-refresh hidden></p>'
+    )
+    deleted_notice = (
+        f'<p id="deleted-notice" data-refresh class="notice conflict {ui_chrome.banner_class("warn")}">'
+        "This post is deleted. Restore it to edit or publish again.</p>"
+        if is_deleted
+        else '<p id="deleted-notice" data-refresh hidden></p>'
+    )
     pr_open_notice = (
         f'<p id="pr-open-notice" data-refresh class="notice conflict {ui_chrome.banner_class("warn")}">This post has an open '
         "publish pull request; saving is refused until it merges or closes.</p>"
-        if publish_pr_open
+        if publish_pr_open and not delete_pending
         else '<p id="pr-open-notice" data-refresh hidden></p>'
     )
     offers = offers_for(
@@ -1000,6 +1093,9 @@ def editor_page(
         publish_pr_open=publish_pr_open,
         publish_run_active=publish_run_active,
         unpublish_pr_open=unpublish_pr_open,
+        delete_pending=delete_pending,
+        run_in_flight=run_in_flight,
+        live_on_main=live_on_main,
     )
     details = status_details(
         draft["status"],
@@ -1009,6 +1105,7 @@ def editor_page(
         publish_run_active=publish_run_active,
         publish_pr_open=publish_pr_open,
         unpublish_pr_open=unpublish_pr_open,
+        delete_pending=delete_pending,
     )
     frontmatter = draft["frontmatter"]
     title_value = frontmatter.get("title", "")
@@ -1027,10 +1124,20 @@ def editor_page(
 <button type="button" id="backup-discard" class="lat-btn lat-btn--ghost">Discard</button>
 </div>
 {lock_notice}
+{delete_pending_notice}
+{deleted_notice}
 {pr_open_notice}
 <div class="editor-bar" id="editor-bar">
 {_status_pill(draft["status"], details)}
-{_save_control(publish_run_active, publish_pr_open, locked_by)}
+{
+        _save_control(
+            publish_run_active,
+            publish_pr_open,
+            locked_by,
+            delete_pending=delete_pending,
+            is_deleted=is_deleted,
+        )
+    }
 <span id="save-state" class="save-state" data-state="idle" role="status" aria-live="polite">No unsaved changes</span>
 <span id="upload-state" class="upload-state" role="status" aria-live="polite"></span>
 </div>
@@ -1312,21 +1419,24 @@ def _success_result_html(result: dict[str, Any], post_url: str | None) -> str:
     in `result` itself, so the caller derives it from the built version's (or
     the draft's) frontmatter before this function ever sees it."""
     rows = []
-    preview_url = result.get("preview_url")
-    # A run with no derivable post link falls back to the site root.
-    primary_url = post_url if isinstance(post_url, str) and post_url else preview_url
-    if isinstance(primary_url, str) and primary_url:
-        safe_url = escape(primary_url)
-        rows.append(f'<li>preview: <a href="{safe_url}">{safe_url}</a></li>')
-    if (
-        isinstance(post_url, str)
-        and post_url
-        and isinstance(preview_url, str)
-        and preview_url
-        and preview_url != post_url
-    ):
-        safe_site_url = escape(preview_url)
-        rows.append(f'<li>preview site: <a href="{safe_site_url}">{safe_site_url}</a></li>')
+    if result.get("torn_down"):
+        rows.append("<li>preview: removed</li>")
+    else:
+        preview_url = result.get("preview_url")
+        # A run with no derivable post link falls back to the site root.
+        primary_url = post_url if isinstance(post_url, str) and post_url else preview_url
+        if isinstance(primary_url, str) and primary_url:
+            safe_url = escape(primary_url)
+            rows.append(f'<li>preview: <a href="{safe_url}">{safe_url}</a></li>')
+        if (
+            isinstance(post_url, str)
+            and post_url
+            and isinstance(preview_url, str)
+            and preview_url
+            and preview_url != post_url
+        ):
+            safe_site_url = escape(preview_url)
+            rows.append(f'<li>preview site: <a href="{safe_site_url}">{safe_site_url}</a></li>')
     slug = result.get("slug")
     if isinstance(slug, str) and slug:
         rows.append(f"<li>slug: {escape(slug)}</li>")

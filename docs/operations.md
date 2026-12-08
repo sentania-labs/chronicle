@@ -74,9 +74,9 @@ own token is minted on first start and written to `data/state/ui_token.txt`,
 mode 0600, never logged. That file is the only plaintext token on disk;
 treat it as a credential.
 
-`approve`, `request_revision`, `reject`, `restore`, and `unpublish` are
-reserved for the `ui` token (spec section 11, ADR 004); any other token gets
-a 403 naming the action.
+`approve`, `request_revision`, `reject`, `restore`, `unpublish`, and `delete`
+are reserved for the `ui` token (spec section 11, ADR 004); any other token
+gets a 403 naming the action.
 
 ## The three images
 
@@ -89,7 +89,8 @@ One repository, one `Dockerfile`, three build targets, per spec section 14:
   reported "not configured" until it is bootstrapped).
 - **builder**: Hugo extended (pinned by the `HUGO_VERSION` build arg,
   default `0.164.0`), plus git for the blog repo clone. Polls the run
-  queue, builds `preview` runs, and writes a heartbeat.
+  queue, builds `preview` runs, executes `preview_teardown` jobs for
+  deleted posts, and writes a heartbeat.
 - **preview**: a small Python static file server (ADR 010) over the
   preview volume, serving `/preview/<slug>/...`, no directory listing, a
   `GET /healthz`.

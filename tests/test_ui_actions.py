@@ -146,13 +146,17 @@ def test_approved_keeps_a_retryable_publish_and_a_disabled_preview() -> None:
     assert offers["preview"].reason == "Already approved"
 
 
-@pytest.mark.parametrize("status", ["rejected", "unpublished"])
+@pytest.mark.parametrize("status", ["rejected", "unpublished", "deleted"])
 def test_rejected_and_unpublished_offer_restore_not_publish(status: str) -> None:
     offers = by_action(offers_for(status, has_preview=True))
     assert "approve" not in offers
     assert offers["restore"].state == AVAILABLE
     assert offers["preview"].state == DISABLED
     assert offers["preview"].reason == "Restore first"
+    if status == "deleted":
+        assert "delete" not in offers
+    else:
+        assert offers["delete"].state == AVAILABLE
 
 
 def test_publish_is_absent_while_a_publish_pr_or_run_is_in_flight() -> None:
