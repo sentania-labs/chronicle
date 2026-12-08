@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import httpx
 
-from chronicle.api.github_client import GitHubApiError, TestRepoOps
+from chronicle.api.github_client import AppRepoOps, GitHubApiError, TestRepoOps
 
 
 def _ops(transport: httpx.MockTransport) -> TestRepoOps:
@@ -67,3 +67,42 @@ def test_delete_ref_treats_a_non_json_422_body_as_a_real_failure() -> None:
         assert exc.error_class == "delete_ref_failed"
     else:
         raise AssertionError("expected delete_ref to raise on a non-JSON 422 body")
+
+
+def test_close_pull_patches_state_closed_for_both_repo_ops() -> None:
+    seen: list[tuple[str, str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, request.content))
+        return httpx.Response(200, json={"number": 42, "state": "closed", "merged": False})
+
+    transport = httpx.MockTransport(handler)
+    test_ops = _ops(transport)
+    app_ops = AppRepoOps(
+        owner="o",
+        repo="r",
+        api_base="https://api.github.com",
+        transport=transport,
+        token_provider=lambda: "app-tok",
+    )
+
+    assert test_ops.close_pull(42)["state"] == "closed"
+    assert app_ops.close_pull(42)["state"] == "closed"
+    assert len(seen) == 2
+    for method, path, body in seen:
+        assert method == "PATCH"
+        assert path == "/repos/o/r/pulls/42"
+        assert b'"closed"' in body
+
+
+def test_close_pull_raises_close_pull_failed_on_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(422, json={"message": "Pull request is already merged"})
+
+    ops = _ops(httpx.MockTransport(handler))
+    try:
+        ops.close_pull(42)
+    except GitHubApiError as exc:
+        assert exc.error_class == "close_pull_failed"
+    else:
+        raise AssertionError("expected close_pull to raise on 422")

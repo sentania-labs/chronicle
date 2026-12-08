@@ -22,7 +22,7 @@ from .errors import ApiError
 ANY_ACTOR = "any"
 UI_ACTOR = "ui"
 
-RESERVED_ACTIONS = ("approve", "request_revision", "reject", "restore", "unpublish")
+RESERVED_ACTIONS = ("approve", "request_revision", "reject", "restore", "unpublish", "delete")
 DRAFT_ACTIONS = ("submit", "preview", *RESERVED_ACTIONS)
 
 
@@ -56,6 +56,19 @@ DRAFT_TRANSITIONS: dict[tuple[str, str], Transition] = {
     ("in_review", "reject"): Transition("rejected", actor=UI_ACTOR, feedback_required=True),
     ("rejected", "restore"): Transition("drafting", actor=UI_ACTOR),
     ("unpublished", "restore"): Transition("drafting", actor=UI_ACTOR),
+    ("deleted", "restore"): Transition("drafting", actor=UI_ACTOR),
+    # Delete moves a non-live draft straight to `deleted`. For a post that is
+    # live on main (in `published` or revised into a working status) or has an
+    # open publish PR, the store sets `delete_pending` and queues the GitHub
+    # work instead of changing the status immediately; `deleted` itself is the
+    # only status that cannot be deleted.
+    ("drafting", "delete"): Transition("deleted", actor=UI_ACTOR),
+    ("in_review", "delete"): Transition("deleted", actor=UI_ACTOR),
+    ("revision_requested", "delete"): Transition("deleted", actor=UI_ACTOR),
+    ("rejected", "delete"): Transition("deleted", actor=UI_ACTOR),
+    ("unpublished", "delete"): Transition("deleted", actor=UI_ACTOR),
+    ("approved", "delete"): Transition("deleted", actor=UI_ACTOR),
+    ("published", "delete"): Transition("published", actor=UI_ACTOR, run_kind="unpublish"),
     # `unpublished` is set only on an observed merge, which arrives with the
     # GitHub client, so this round's unpublish queues the run and leaves the
     # status where it is.
@@ -228,8 +241,19 @@ def resolve_run_outcome(status: str, outcome: str) -> Transition | None:
     return RUN_OUTCOME_TRANSITIONS.get((status, outcome))
 
 
-def resolve_watch(status: str, event: str) -> Transition | None:
-    """The status change an observed PR outcome implies, or None to leave it alone."""
+def resolve_watch(status: str, event: str, *, delete_pending: bool = False) -> Transition | None:
+    """The status change an observed PR outcome implies, or None to leave it alone.
+
+    When `delete_pending` is set on a watched unpublish PR, merging moves the
+    draft to `deleted` regardless of its pre-delete status, and closing
+    without merging leaves the status unchanged (replacing the ordinary
+    `published` + closed = `in_review` transition for that case).
+    """
+    if delete_pending:
+        if event == "merged":
+            return Transition("deleted")
+        if event == "closed":
+            return Transition(status)
     return WATCH_TRANSITIONS.get((status, event))
 
 

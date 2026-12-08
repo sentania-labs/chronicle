@@ -259,6 +259,14 @@ class Index:
         row = self.conn.execute(sql, params).fetchone()
         return row["id"] if row else None
 
+    def succeeded_run_ids(self, draft_id: str, kind: str) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT id FROM runs WHERE draft_id = ? AND kind = ? AND status = 'succeeded'"
+            " ORDER BY created_at DESC, rowid DESC",
+            (draft_id, kind),
+        )
+        return [row["id"] for row in rows]
+
     def run_ids_with_status(self, status: str, kind: str | None = None) -> list[str]:
         sql = "SELECT id FROM runs WHERE status = ?"
         params: tuple[Any, ...] = (status,)
@@ -291,7 +299,14 @@ class Index:
     # first is a reviewer sending the draft back, the rest are every event
     # type that leaves the author's side (a submit to review, and the
     # terminal outcomes review can end in). See `ui_status.came_back_from_review`.
-    _REVIEW_ANSWERED_TO_STATUSES = ("in_review", "approved", "published", "rejected", "unpublished")
+    _REVIEW_ANSWERED_TO_STATUSES = (
+        "in_review",
+        "approved",
+        "published",
+        "rejected",
+        "unpublished",
+        "deleted",
+    )
 
     def revision_answer_seqs(
         self, draft_ids: list[str]

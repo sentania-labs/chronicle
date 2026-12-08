@@ -20,7 +20,7 @@ from typing import Any
 
 from ..api import convert
 from ..api import digest as digest_mod
-from ..api.models import Draft, Run, now_stamp
+from ..api.models import Draft, Run, is_valid_slug, now_stamp
 from ..api.store import Store, text_fingerprint
 from . import hugo
 from .leases import Lease, LeaseDirectory
@@ -30,6 +30,7 @@ log = logging.getLogger("chronicle.builder")
 
 TOOLCHAIN_FILE_NAME = "toolchain.json"
 IGNORE_GIT = shutil.ignore_patterns(".git")
+BUILDER_RUN_KINDS = ("preview", "preview_teardown")
 
 # How often the keep-alive thread refreshes the heartbeat and renews the
 # lease while a build is running. Independent of the poll interval: a slow
@@ -146,7 +147,9 @@ def write_loop_heartbeat(settings: BuilderSettings, store: Store | None) -> bool
     installed = hugo.installed_version(settings.hugo_bin)
     preview_dir = store.preview_dir if store is not None else settings.data_dir / "preview"
     preview_writable = check_writable(preview_dir) and check_writable(settings.work_dir)
-    queue_depth = store.queue_depth("preview") if store is not None else None
+    queue_depth = (
+        sum(store.queue_depth(kind) for kind in BUILDER_RUN_KINDS) if store is not None else None
+    )
     write_heartbeat(settings, installed, preview_writable, queue_depth)
     return preview_writable
 
@@ -190,7 +193,7 @@ class BuildKeepAlive:
                 self._settings,
                 self._hugo_version,
                 self._preview_writable,
-                self._store.queue_depth("preview"),
+                sum(self._store.queue_depth(kind) for kind in BUILDER_RUN_KINDS),
             )
             self._lease = self._leases.renew(self._lease)
 
@@ -233,7 +236,9 @@ def recover_expired_leases(store: Store, leases: LeaseDirectory, actor: str) -> 
             store.requeue_run(lease.run_id, actor, f"lease held by {lease.builder_id} expired")
             recovered += 1
         leases.release(lease.run_id)
-    for entry in store.queued_entries(kind="preview"):
+    for entry in store.queued_entries():
+        if entry.get("kind") not in BUILDER_RUN_KINDS:
+            continue
         run = store.get_run(str(entry["run_id"]))
         if run.status == "building" and not leases.held(run.id):
             store.requeue_run(run.id, actor, "building with no live lease")
@@ -242,7 +247,8 @@ def recover_expired_leases(store: Store, leases: LeaseDirectory, actor: str) -> 
 
 
 def claim_next(store: Store, leases: LeaseDirectory, builder_id: str) -> tuple[Run, Lease] | None:
-    """The one queued preview run this builder now owns, or None.
+    """The one queued builder run (`preview` or `preview_teardown`) this
+    builder now owns, or None.
 
     Walks the queue oldest first and takes the first entry whose lease is
     free; a run already leased by someone else, or one whose run record has
@@ -250,7 +256,9 @@ def claim_next(store: Store, leases: LeaseDirectory, builder_id: str) -> tuple[R
     than retried. Returns the lease token alongside the run so the caller can
     renew it through the build instead of discarding it (round C3 review).
     """
-    for entry in store.queued_entries(kind="preview"):
+    for entry in store.queued_entries():
+        if entry.get("kind") not in BUILDER_RUN_KINDS:
+            continue
         run_id = str(entry["run_id"])
         run = store.get_run(run_id)
         if run.status != "queued":
@@ -485,13 +493,111 @@ def build_one(
     return lease
 
 
+def teardown_one(
+    store: Store, settings: BuilderSettings, run: Run, leases: LeaseDirectory, lease: Lease
+) -> Lease:
+    """Remove a deleted post's built preview without touching any newer build.
+
+    If the post was restored and rebuilt before this job ran, the slug symlink
+    already points at the newer `.builds/<new_run_id>/` directory; only the
+    old `.builds/<teardown_run_id>/` directory is removed and the live symlink
+    is left untouched.
+    """
+    draft = store.get_draft(run.draft_id)
+    installed = hugo.installed_version(settings.hugo_bin)
+    store.start_run(run.id, settings.builder_id, installed, toolchain_drift=False)
+    started = time.monotonic()
+    log_path = store.log_path_for(run.id)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    slug = run.teardown_slug or draft.slug or ""
+    target_run_id = run.teardown_run_id
+    try:
+        if not is_valid_slug(slug):
+            raise OSError(f"invalid preview slug {slug!r}")
+        preview_root = store.preview_dir.resolve()
+        destination = store.preview_dir / slug
+        target_build = output_path(store, target_run_id) if target_run_id else None
+        kept_newer = False
+        if destination.is_symlink():
+            current_target = destination.resolve()
+            if target_build is None or current_target == target_build.resolve():
+                destination.unlink()
+                if current_target.exists() and current_target.is_relative_to(preview_root):
+                    shutil.rmtree(current_target)
+            else:
+                # A newer preview replaced the symlink after a restore: keep
+                # the live symlink and remove only the old build directory.
+                kept_newer = True
+                if target_build.exists():
+                    shutil.rmtree(target_build)
+        elif destination.exists():
+            # Legacy non-symlink directory: only remove if no newer preview
+            # succeeded after the target run.
+            newest_preview = store.last_run(draft.id, kind="preview")
+            if (
+                target_run_id is None
+                or newest_preview is None
+                or newest_preview.id == target_run_id
+            ):
+                if destination.is_dir():
+                    shutil.rmtree(destination)
+                else:
+                    destination.unlink()
+            else:
+                kept_newer = True
+        elif target_build is not None and target_build.exists():
+            shutil.rmtree(target_build)
+
+        current_lease = leases.read(run.id)
+        if current_lease is None or current_lease.builder_id != settings.builder_id:
+            log.warning("run %s: lease lost mid-teardown, discarding result", run.id)
+            store.lease_lost(run.id, settings.builder_id, "lease taken by another builder")
+            return lease
+
+        wall_time = time.monotonic() - started
+        target_label = target_run_id or "unknown"
+        note = (
+            f"preview teardown for {slug}: kept newer preview, removed old build {target_run_id}\n"
+            if kept_newer
+            else f"preview teardown for {slug}: removed preview (run {target_label})\n"
+        )
+        log_path.write_text(note, encoding="utf-8")
+        store.finish_run(
+            run.id,
+            settings.builder_id,
+            succeeded=True,
+            result={
+                "slug": slug,
+                "target_run_id": target_run_id,
+                "kept_newer": kept_newer,
+                "wall_time_seconds": round(wall_time, 3),
+            },
+        )
+    except OSError as exc:
+        wall_time = time.monotonic() - started
+        log_path.write_text(f"preview teardown failed: {exc}\n", encoding="utf-8")
+        store.finish_run(
+            run.id,
+            settings.builder_id,
+            succeeded=False,
+            result={
+                "slug": slug,
+                "target_run_id": target_run_id,
+                "error_class": "preview_teardown_failed",
+                "message": "could not remove the built preview",
+                "wall_time_seconds": round(wall_time, 3),
+            },
+        )
+    return lease
+
+
 def _prepare_scratch(store: Store, scratch: Path) -> Path:
     _copy_site(store.site_dir, scratch)
     return scratch
 
 
 def tick(store: Store, settings: BuilderSettings, leases: LeaseDirectory) -> bool:
-    """One loop iteration: recover, claim at most one run, build it if claimed.
+    """One loop iteration: recover, claim at most one run, execute it if claimed.
 
     Returns whether a run was claimed, purely so `main.run` can log something
     more useful than "polled" on every idle tick.
@@ -510,7 +616,10 @@ def tick(store: Store, settings: BuilderSettings, leases: LeaseDirectory) -> boo
         return False
     run, lease = claimed
     try:
-        build_one(store, settings, run, leases, lease)
+        if run.kind == "preview_teardown":
+            teardown_one(store, settings, run, leases, lease)
+        else:
+            build_one(store, settings, run, leases, lease)
     finally:
         # Only drops the file if this builder still owns it: a lease this
         # builder lost mid-build already belongs to whoever took it over,

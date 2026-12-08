@@ -29,7 +29,7 @@ DISABLED = "disabled"
 
 # The actions rendered from their own rules below rather than as a plain
 # button per table entry. `revise` is a save's side effect, never a button.
-_SPECIAL = ("preview", "approve", "revise")
+_SPECIAL = ("preview", "approve", "revise", "delete")
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,19 @@ class Offer:
     reserved: bool = False
     # The steps a click runs (`transitions.plan_action`); empty when disabled.
     steps: tuple[str, ...] = ()
+    danger: bool = False
+    confirm: str = ""
+
+
+def delete_confirm_message(*, live_on_main: bool = False, publish_pr_open: bool = False) -> str:
+    """The confirmation prompt shown before submitting Delete."""
+    if live_on_main:
+        return "Delete this post? It will be taken off the live site via an unpublish pull request."
+    if publish_pr_open:
+        return (
+            "Delete this post? Its open publish pull request will be closed and the branch deleted."
+        )
+    return "Delete this post? It will be hidden from the board and can be restored later."
 
 
 def offers_for(
@@ -54,6 +67,9 @@ def offers_for(
     publish_pr_open: bool = False,
     publish_run_active: bool = False,
     unpublish_pr_open: bool = False,
+    delete_pending: bool = False,
+    run_in_flight: bool = False,
+    live_on_main: bool = False,
 ) -> list[Offer]:
     """The editor's action offers for a draft in `status`, in display order.
 
@@ -64,7 +80,16 @@ def offers_for(
     table cannot see. `unpublish_pr_open` blocks a Preview that would first
     revise the post: the unpublish PR is about to remove it from main, and a
     revise moves the record to `drafting`, where the merge has no transition.
+    `delete_pending` disables every action until the pending delete finishes
+    or fails. `run_in_flight` disables Delete while a preview, publish, or
+    unpublish run is queued or building.
     """
+    if delete_pending:
+        return [
+            Offer("preview", "Preview", DISABLED, reason="Delete pending"),
+            Offer("delete", "Delete", DISABLED, reason="Delete pending", reserved=True),
+        ]
+
     offers: list[Offer] = []
 
     preview_plan = plan_action(status, "preview", True)
@@ -99,11 +124,31 @@ def offers_for(
                 steps=(action,),
             )
         )
+
+    if (status, "delete") in DRAFT_TRANSITIONS:
+        if run_in_flight:
+            offers.append(
+                Offer("delete", "Delete", DISABLED, reason="Run in progress", reserved=True)
+            )
+        else:
+            offers.append(
+                Offer(
+                    "delete",
+                    "Delete",
+                    reserved=True,
+                    steps=("delete",),
+                    danger=True,
+                    confirm=delete_confirm_message(
+                        live_on_main=live_on_main or status == "published",
+                        publish_pr_open=publish_pr_open,
+                    ),
+                )
+            )
     return offers
 
 
 def _preview_reason(status: str) -> str:
-    if status in ("rejected", "unpublished"):
+    if status in ("rejected", "unpublished", "deleted"):
         return "Restore first"
     return "Already approved"
 
@@ -117,7 +162,7 @@ def _publish_offer(
     publish_run_active: bool,
 ) -> Offer | None:
     label = "Republish" if republish else "Publish"
-    if status in ("rejected", "unpublished"):
+    if status in ("rejected", "unpublished", "deleted"):
         # Restore is the way back, and it is offered on its own; a disabled
         # Publish here would promise a path that starts with a different button.
         return None
@@ -149,6 +194,9 @@ def staged_refusal(
     publish_pr_open: bool = False,
     publish_run_active: bool = False,
     unpublish_pr_open: bool = False,
+    delete_pending: bool = False,
+    run_in_flight: bool = False,
+    live_on_main: bool = False,
 ) -> str | None:
     """Why a click on `action` must be refused, or None when it may run.
 
@@ -173,6 +221,9 @@ def staged_refusal(
                 publish_pr_open=publish_pr_open,
                 publish_run_active=publish_run_active,
                 unpublish_pr_open=unpublish_pr_open,
+                delete_pending=delete_pending,
+                run_in_flight=run_in_flight,
+                live_on_main=live_on_main,
             )
             if candidate.action == action
         ),

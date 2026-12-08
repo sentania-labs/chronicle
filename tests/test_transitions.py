@@ -28,6 +28,7 @@ DISALLOWED = [
     ("published", "approve"),
     ("unpublished", "submit"),
     ("rejected", "preview"),
+    ("deleted", "preview"),
 ]
 
 

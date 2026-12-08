@@ -52,8 +52,9 @@ DRAFT_STATUSES = (
     "published",
     "unpublished",
     "rejected",
+    "deleted",
 )
-RUN_KINDS = ("preview", "publish", "unpublish")
+RUN_KINDS = ("preview", "publish", "unpublish", "delete", "preview_teardown")
 # A run is queued by the api, claimed and moved to building by a builder, and
 # ends succeeded or failed. `requeued` is not a status: a run a crashed
 # builder left behind goes back to `queued`, which is the same state it was
@@ -204,6 +205,11 @@ class Draft(BaseModel):
     # #71), so a later publish at a different url swaps it rather than
     # adding a second one. None until a publish merge has filled one.
     announcement_link: str | None = None
+    # True while a delete is waiting on GitHub (closing an open publish PR,
+    # running an unpublish PR, or waiting for an unpublish PR to merge). Not
+    # a status: the post keeps its current status until the delete settles,
+    # and edits and other actions are refused with 409 while this is set.
+    delete_pending: bool = False
 
 
 class Version(BaseModel):
@@ -306,6 +312,11 @@ class Run(BaseModel):
     # timeout gets a fresh window rather than failing on the next sweep
     # (ADR 020 amendment). None on a run that has never been requeued.
     requeued_at: str | None = None
+    # A `preview_teardown` run only: the slug and preview run id whose built
+    # output should be removed. Recording the specific preview run id keeps a
+    # late teardown from deleting a newer preview built after a restore.
+    teardown_slug: str | None = None
+    teardown_run_id: str | None = None
 
 
 class WatchEntry(BaseModel):

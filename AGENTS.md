@@ -146,6 +146,24 @@ and `test` jobs run; `make build` builds all three Docker targets locally.
   them on a publish merge through `Store.fill_announcement_links`, a
   `chronicle`-authored version that never changes the status (ADR 021
   amendment, issue #71).
+- **A pending delete is a boolean field, and preview teardown is a builder
+  job.** `Draft.delete_pending` (not a status: `deleted` is the only status)
+  holds a post at its pre-delete status while the publisher closes an open
+  publish/republish PR (`run.kind == "delete"`) or runs an unpublish PR
+  (`run.kind == "unpublish"`), and refuses saves, image edits, and other
+  draft actions with 409 alongside `status == "deleted"`. The watcher checks
+  `delete_pending` before `WATCH_TRANSITIONS` on unpublish PRs so a merge
+  moves the post from any status to `deleted` and a close without merge
+  clears `delete_pending` and restores editability at the pre-delete status;
+  if a publish PR merges before a queued `delete` run closes it, the watcher
+  clears `delete_pending` and lands `published` instead of marking a live
+  post `deleted`. Preview removal runs as a `preview_teardown` queue entry
+  claimed by the builder (keeping `/data/preview` unmounted in the api
+  container), never counts as an in-flight run blocking Restore or saves,
+  compares the slug symlink against `run.teardown_run_id` so a newer preview
+  built after a restore is preserved, marks the torn-down preview run
+  `torn_down: true` so every preview surface stops reporting it, and
+  surfaces teardown failures on `/admin`.
 - **The index is a cache; single-record reads must not use it.** Lists and
   cursors come from SQLite, a record's own content always comes from its
   file, and `chronicle reindex` rebuilds every row. See

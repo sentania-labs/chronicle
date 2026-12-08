@@ -133,6 +133,7 @@ input[type="file"]::file-selector-button {
 .chr-card-head h3 { margin: 0; margin-right: var(--space-3); }
 .chr-card-head a { text-decoration: none; }
 .chr-card-head a:hover { text-decoration: underline; }
+.chr-card-actions { margin-left: auto; }
 .chr-cards .muted { margin: 0; }
 .chr-cards .muted + .muted { margin-top: var(--space-2); }
 details#published { margin-top: var(--space-9); }
@@ -193,7 +194,9 @@ details#published > summary { cursor: pointer; font-weight: 600; padding: var(--
 .backup-banner { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-5); margin-bottom: var(--space-7); }
 .backup-banner[hidden] { display: none; }
 #backup-banner-text { flex: 1 1 16rem; }
-#pr-open-notice:not([hidden]) { margin: 0 0 var(--space-7); }
+#pr-open-notice:not([hidden]),
+#delete-pending-notice:not([hidden]),
+#deleted-notice:not([hidden]) { margin: 0 0 var(--space-7); }
 
 .editor-layout { display: grid; grid-template-columns: minmax(0, 1fr) 24rem; gap: var(--space-7); align-items: start; }
 /* Phone width (issue #66): the side column stacks under the editor instead

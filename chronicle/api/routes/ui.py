@@ -77,7 +77,10 @@ def _dump(model: Any) -> dict[str, Any]:
 def _preview_url(run: Any) -> str | None:
     if run is None or run.status != "succeeded":
         return None
-    url = (run.result or {}).get("preview_url")
+    result = run.result or {}
+    if result.get("torn_down"):
+        return None
+    url = result.get("preview_url")
     return url if isinstance(url, str) else None
 
 
@@ -352,6 +355,7 @@ def _board_row(
     draft: Draft,
     flags_by_draft: dict[str, list[dict[str, Any]]],
     seqs_by_draft: dict[str, tuple[int | None, int | None]],
+    live_ids: set[str],
 ) -> dict[str, Any]:
     store = services.store
     versions = store.list_versions(draft.id)
@@ -365,6 +369,7 @@ def _board_row(
         if last_preview
         else None
     )
+    watch = store.get_watch(draft.id)
     request_seq, answered_seq = seqs_by_draft.get(draft.id, (None, None))
     return {
         "draft": _dump(draft),
@@ -378,6 +383,9 @@ def _board_row(
             draft.status, request_seq=request_seq, answered_seq=answered_seq
         ),
         "editing": _editing(services, draft.id),
+        "live_on_main": draft.id in live_ids,
+        "publish_pr_open": watch is not None and watch.kind == "publish",
+        "run_in_flight": store.active_draft_run(draft.id) is not None,
     }
 
 
@@ -431,11 +439,15 @@ def drafts_board(
     # One query for every draft id the page will render, not one per card:
     # `events` carries no index on its JSON fields, so this is a single scan
     # of the table rather than a scan per row.
-    page_draft_ids = [d.id for d in active] + [d.id for d in visible.items]
+    page_drafts = [*active, *visible.items]
+    page_draft_ids = [d.id for d in page_drafts]
     seqs_by_draft = store.index.revision_answer_seqs(page_draft_ids)
-    active_rows = [_board_row(services, d, flags_by_draft, seqs_by_draft) for d in active]
+    live_ids = store.live_on_main_ids(page_drafts)
+    active_rows = [_board_row(services, d, flags_by_draft, seqs_by_draft, live_ids) for d in active]
     archive_pg = Page(
-        items=[_board_row(services, d, flags_by_draft, seqs_by_draft) for d in visible.items],
+        items=[
+            _board_row(services, d, flags_by_draft, seqs_by_draft, live_ids) for d in visible.items
+        ],
         page=visible.page,
         page_size=visible.page_size,
         total=visible.total,
@@ -465,6 +477,9 @@ def _offer_state(store: Store, draft: Draft, preview_run: Any) -> dict[str, bool
         # round C5 review found this button rendering and 409ing on every
         # click for exactly that window.
         "publish_run_active": store.active_publish_run(draft.id) is not None,
+        "delete_pending": draft.delete_pending,
+        "run_in_flight": store.active_draft_run(draft.id) is not None,
+        "live_on_main": store.is_live_on_main(draft),
     }
 
 
@@ -822,7 +837,17 @@ async def draft_action(
             notice_kind="error",
             status_code=exc.status_code,
         )
-    return RedirectResponse(f"/content/drafts/{draft_id}", status_code=303)
+    raw_next = str(form_data.get("next") or "")
+    target = (
+        raw_next
+        if raw_next.startswith("/content/drafts")
+        and not raw_next.startswith("//")
+        and "\r" not in raw_next
+        and "\n" not in raw_next
+        and "\\" not in raw_next
+        else f"/content/drafts/{draft_id}"
+    )
+    return RedirectResponse(target, status_code=303)
 
 
 @router.get("/content/drafts/{draft_id}/diff", response_class=HTMLResponse)
@@ -930,11 +955,23 @@ def draft_image_file(
 def draft_image_detach(
     draft_id: str,
     image_id: str,
+    request: Request,
     _origin: None = Depends(check_same_origin),
     consumer: Consumer = Depends(require_ui_consumer),
     services: Services = Depends(get_services),
-) -> RedirectResponse:
-    services.store.detach_image(draft_id, image_id, consumer.name)
+) -> Any:
+    try:
+        services.store.detach_image(draft_id, image_id, consumer.name)
+    except ApiError as exc:
+        return _editor_response(
+            services,
+            draft_id,
+            **page_chrome(request),
+            viewer=consumer.name,
+            notice=exc.message,
+            notice_kind="error",
+            status_code=exc.status_code,
+        )
     return RedirectResponse(f"/content/drafts/{draft_id}", status_code=303)
 
 

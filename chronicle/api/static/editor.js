@@ -921,6 +921,9 @@ function copyStateText(outcome) {
   // An action button (Preview, Publish and the rest) works on the last saved
   // version, not on what is in the editor.
   document.addEventListener("submit", function (event) {
+    if (event.defaultPrevented) {
+      return;
+    }
     var target = event.target;
     if (target && target.classList && target.classList.contains("action-form") && isDirty()) {
       flushBackup();

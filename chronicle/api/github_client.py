@@ -207,6 +207,7 @@ class GitHubRepoOps(Protocol):
     def get_pull(self, number: int) -> dict[str, Any]: ...
     def list_open_pulls_by_head(self, head: str) -> list[dict[str, Any]]: ...
     def update_pull_body(self, number: int, body: str) -> dict[str, Any]: ...
+    def close_pull(self, number: int) -> dict[str, Any]: ...
 
 
 @dataclass
@@ -351,6 +352,13 @@ class _HttpRepoOps:
         with self._client() as client:
             response = client.patch(self._path(f"/pulls/{number}"), json={"body": body})
         _raise_for_status(response, "update_pull_failed")
+        result: dict[str, Any] = response.json()
+        return result
+
+    def close_pull(self, number: int) -> dict[str, Any]:
+        with self._client() as client:
+            response = client.patch(self._path(f"/pulls/{number}"), json={"state": "closed"})
+        _raise_for_status(response, "close_pull_failed")
         result: dict[str, Any] = response.json()
         return result
 

@@ -30,8 +30,10 @@ DRAFT = "Draft"
 APPROVED = "Approved"
 PUBLISHED = "Published"
 REJECTED = "Rejected"
+DELETED = "Deleted"
 
 # The whole vocabulary a reader sees, in the order the board's filter lists it.
+STATUS_WORDS: tuple[str, ...] = (DRAFT, APPROVED, PUBLISHED, REJECTED, DELETED)
 FOUR_WORDS: tuple[str, ...] = (DRAFT, APPROVED, PUBLISHED, REJECTED)
 
 STATUS_LABELS: dict[str, str] = {
@@ -43,16 +45,17 @@ STATUS_LABELS: dict[str, str] = {
     "approved": APPROVED,
     "published": PUBLISHED,
     "rejected": REJECTED,
+    "deleted": DELETED,
 }
 
 
 # Which Lattice state colour a status carries, or "" for the neutral badge.
 # A state colour carries state and nothing else: `published` is done (ok) and
-# `rejected` is a refusal (bad). Draft and Approved stay neutral on purpose:
-# the label already says which, and colouring them apart would be decoration.
-# "Waiting on a person" (warn) is no longer a status colour; it belongs to the
-# `Came back from review` detail (`status_details`), which is where a draft
-# that a reviewer sent back is told apart on the board.
+# `rejected` / `deleted` are bad/removed. Draft and Approved stay neutral on
+# purpose: the label already says which, and colouring them apart would be
+# decoration. "Waiting on a person" (warn) is no longer a status colour; it
+# belongs to the `Came back from review` detail (`status_details`), which is
+# where a draft that a reviewer sent back is told apart on the board.
 STATUS_TONES: dict[str, str] = {
     "drafting": "",
     "previewed": "",
@@ -62,6 +65,7 @@ STATUS_TONES: dict[str, str] = {
     "approved": "",
     "published": "ok",
     "rejected": "bad",
+    "deleted": "bad",
 }
 
 
@@ -74,9 +78,9 @@ def status_tone(status: str) -> str:
 
 
 def label_counts(counts: dict[str, int]) -> dict[str, int]:
-    """Per-status counts summed under the four-word labels, in vocabulary
+    """Per-status counts summed under the human labels, in vocabulary
     order. A status the mapping does not know keeps its own name."""
-    totals: dict[str, int] = {word: 0 for word in FOUR_WORDS}
+    totals: dict[str, int] = {word: 0 for word in STATUS_WORDS}
     for status, count in counts.items():
         label = status_label(status)
         totals[label] = totals.get(label, 0) + count
@@ -96,8 +100,8 @@ def statuses_for_label(label: str) -> tuple[str, ...]:
 
 
 def filter_options() -> list[tuple[str, str]]:
-    """(query value, text) for each of the four words, in vocabulary order."""
-    return [(",".join(statuses_for_label(word)), word) for word in FOUR_WORDS]
+    """(query value, text) for each status label, in vocabulary order."""
+    return [(",".join(statuses_for_label(word)), word) for word in STATUS_WORDS]
 
 
 def parse_status_filter(value: str | None) -> list[str]:
@@ -125,6 +129,7 @@ PREVIEW_STALE = "Preview out of date"
 PUBLISHING = "Publishing"
 PUBLISH_PR_OPEN = "Publish PR open"
 UNPUBLISH_PR_OPEN = "Unpublish PR open"
+DELETE_PENDING = "Delete pending"
 
 
 def came_back_from_review(
@@ -176,6 +181,7 @@ def status_details(
     publish_run_active: bool = False,
     publish_pr_open: bool = False,
     unpublish_pr_open: bool = False,
+    delete_pending: bool = False,
 ) -> list[Detail]:
     """The facts to show beside a status badge, most important first.
 
@@ -186,6 +192,8 @@ def status_details(
     so an approved post shows one "Approved", never two.
     """
     details: list[Detail] = []
+    if delete_pending:
+        details.append(Detail(DELETE_PENDING, "warn"))
     if came_back:
         details.append(Detail(CAME_BACK, "warn"))
     if preview_built and status in ("drafting", "in_review", "revision_requested"):

@@ -55,6 +55,7 @@ class FakeRepoOps:
         self.refs[ref] = sha
 
     def delete_ref(self, ref: str) -> None:
+        self._maybe_fail("delete_ref")
         self.calls.append("delete_ref")
         self.refs.pop(ref, None)
 
@@ -79,6 +80,7 @@ class FakeRepoOps:
         return sha
 
     def create_tree(self, base_tree: str, entries: list[dict[str, Any]]) -> str:
+        self._maybe_fail("create_tree")
         self.calls.append("create_tree")
         sha = self._sha("tree")
         self.trees[sha] = entries
@@ -108,6 +110,7 @@ class FakeRepoOps:
         return pr
 
     def get_pull(self, number: int) -> dict[str, Any]:
+        self._maybe_fail("get_pull")
         self.calls.append("get_pull")
         return self.pulls[number]
 
@@ -121,6 +124,17 @@ class FakeRepoOps:
         self.calls.append("update_pull_body")
         self.pulls[number]["body"] = body
         return self.pulls[number]
+
+    def close_pull(self, number: int) -> dict[str, Any]:
+        self._maybe_fail("close_pull")
+        self.calls.append("close_pull")
+        pr = self.pulls[number]
+        if pr.get("merged"):
+            from chronicle.api.github_client import GitHubApiError
+
+            raise GitHubApiError("close_pull_failed", f"PR #{number} is already merged")
+        pr["state"] = "closed"
+        return pr
 
     # Test-only helpers, not part of GitHubRepoOps.
 

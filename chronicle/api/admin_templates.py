@@ -383,6 +383,22 @@ def status_page(status: dict[str, Any], notice: str | None = None) -> str:
     preview_run_rows = "".join(
         row(name, count) for name, count in status["preview_runs_by_status"].items()
     )
+    teardown_failures = status.get("preview_teardown_failures") or []
+    teardown_failure_html = ""
+    if teardown_failures:
+        tf_rows = "".join(
+            "<tr>"
+            f'<td><a href="/content/drafts/{escape(item["draft_id"])}">'
+            f"{escape(item['slug'] or item['draft_id'])}</a></td>"
+            f"<td>{ui_chrome.badge(item['error_class'], 'bad')} {escape(item['message'])}</td>"
+            f"<td>{escape(_stamp(item['finished_at'], '-'))}</td>"
+            f'<td><a href="/runs/{escape(item["run_id"])}">log</a></td>'
+            "</tr>"
+            for item in teardown_failures
+        )
+        teardown_failure_html = "<h3>Preview teardown failures</h3>" + _table(
+            tf_rows, "<th>post</th><th>error</th><th>when</th><th></th>"
+        )
     flag_rows = _flag_rows(row, status.get("reconcile_flags", []))
     conventions = status["toolchain"].get("conventions")
     if conventions:
@@ -467,6 +483,7 @@ def status_page(status: dict[str, Any], notice: str | None = None) -> str:
 {_table(builder_rows)}
 <h3>Preview runs by status</h3>
 {_table(preview_run_rows or none_row)}
+{teardown_failure_html}
 </section>
 <section class="lat-card">
 <h2>Publisher</h2>

@@ -593,3 +593,43 @@ def test_uploading_over_an_orphan_feature_option_fills_in_its_image_src(
     assert out["optionSrc"] == "/content/drafts/d1/images/newsha/file"
     assert out["thumbHidden"] is False
     assert out["thumbSrc"].endswith("/content/drafts/d1/images/newsha/file")
+
+
+CONFIRM_PAGE = """<!doctype html><meta charset="utf-8"><base href="http://localhost/">
+<form id="del-form" method="post" action="/content/drafts/d1/actions/delete"
+      data-confirm="Delete this post? It will be taken off the live site.">
+<button type="submit">Delete</button>
+</form>
+<pre id="results"></pre>
+<script src="file://{ui_js}"></script>
+<script>
+var messages = [];
+var answer = false;
+window.confirm = function (msg) {{ messages.push(msg); return answer; }};
+var form = document.getElementById("del-form");
+var first = new Event("submit", {{ bubbles: true, cancelable: true }});
+form.dispatchEvent(first);
+var cancelled = first.defaultPrevented;
+answer = true;
+var second = new Event("submit", {{ bubbles: true, cancelable: true }});
+form.dispatchEvent(second);
+var allowed = !second.defaultPrevented;
+document.getElementById("results").textContent = JSON.stringify({{
+  messages: messages,
+  cancelled: cancelled,
+  allowed: allowed,
+}});
+</script>
+"""
+
+
+def test_data_confirm_cancels_or_allows_form_submit(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        "confirm.html",
+        CONFIRM_PAGE.format(ui_js=(STATIC / "ui.js").as_posix()),
+    )
+    assert out["cancelled"] is True
+    assert out["allowed"] is True
+    assert len(out["messages"]) == 2
+    assert "taken off the live site" in out["messages"][0]

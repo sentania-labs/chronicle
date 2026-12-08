@@ -131,6 +131,8 @@ def _preview_url(last_preview_run: Any) -> str | None:
     if last_preview_run is None or last_preview_run.status != "succeeded":
         return None
     result = last_preview_run.result or {}
+    if result.get("torn_down"):
+        return None
     url = result.get("preview_url")
     return url if isinstance(url, str) else None
 
@@ -143,6 +145,7 @@ def get_status(draft_id: str, services: Services = Depends(get_services)) -> dic
     published = draft.published or {}
     return {
         "status": draft.status,
+        "delete_pending": draft.delete_pending,
         "slug": draft.slug,
         "last_run": last_run.model_dump(mode="json") if last_run else None,
         "preview_url": _preview_url(last_preview_run),

@@ -49,8 +49,8 @@ def _handle_merged(store: Store, target: RepoTarget, watch: WatchEntry) -> None:
     # reaches it after an earlier attempt already wrote `draft.status` but
     # failed before its event, commit, or index upsert landed completes
     # exactly those missing steps instead of being skipped.
-    expected_status = "published" if watch.kind == "publish" else "unpublished"
-    already_observed = draft.status == expected_status
+    expected_statuses = ("published",) if watch.kind == "publish" else ("unpublished", "deleted")
+    already_observed = draft.status in expected_statuses
     if (
         watch.kind == "publish"
         and not already_observed
@@ -69,7 +69,9 @@ def _handle_merged(store: Store, target: RepoTarget, watch: WatchEntry) -> None:
             built_version=watch.built_version,
             current_version=draft.version_no,
         )
-    store.observe_pr_outcome(watch.draft_id, "merged", watch.pr_number, actor=WATCHER_ACTOR)
+    store.observe_pr_outcome(
+        watch.draft_id, "merged", watch.pr_number, actor=WATCHER_ACTOR, watch_kind=watch.kind
+    )
     if watch.kind == "publish":
         _fill_announcement_links(store, watch.draft_id, conventions)
     store.clear_watch(watch.draft_id, WATCHER_ACTOR, f"PR #{watch.pr_number} merged")
@@ -102,7 +104,9 @@ def _fill_announcement_links(store: Store, draft_id: str, conventions: Any) -> N
 
 
 def _handle_closed(store: Store, watch: WatchEntry) -> None:
-    store.observe_pr_outcome(watch.draft_id, "closed", watch.pr_number, actor=WATCHER_ACTOR)
+    store.observe_pr_outcome(
+        watch.draft_id, "closed", watch.pr_number, actor=WATCHER_ACTOR, watch_kind=watch.kind
+    )
     store.clear_watch(
         watch.draft_id, WATCHER_ACTOR, f"PR #{watch.pr_number} closed without merging"
     )
