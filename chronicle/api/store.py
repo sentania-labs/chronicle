@@ -863,6 +863,7 @@ class Store:
             "images": self.site_images_for_post(post.path, draft.image_dir, static_dir=static_dir),
             "post_blob_sha": post.sha,
         }
+        self._note_first_publication(draft, draft.live_published)
         warnings.extend(image_warnings)
         return draft, warnings
 
@@ -1222,14 +1223,17 @@ class Store:
         self._refuse_while_publishing(draft, "saved")
         check_frontmatter(frontmatter, current_url=draft.frontmatter.get("url"))
 
-        # ADR 022: once `_pin_slug` has stamped a date, a save that omits it
-        # (the API) or clears it (the editor's Date field) must not lose the
-        # stamp; the filename and url are derived from it, and `_pin_slug`
-        # never runs a second time once `draft.slug` is set. A hand-set
-        # different date still wins over the stored one.
-        if draft.slug is not None and not frontmatter.get("date"):
-            carried = draft.frontmatter.get("date") or convert.stamp_publish_date()
-            frontmatter = {**frontmatter, "date": carried}
+        # ADR 028: a save that omits `date` keeps the stored one, so an API
+        # caller cannot drop it by accident. An explicit empty string (the
+        # editor's Date field cleared) removes it: publish then uses the
+        # publication time. Routing is pinned separately, so neither moves it.
+        if frontmatter.get("date") == "":
+            frontmatter = {k: v for k, v in frontmatter.items() if k != "date"}
+        elif "date" not in frontmatter:
+            if draft.frontmatter.get("date"):
+                frontmatter = {**frontmatter, "date": draft.frontmatter["date"]}
+        if draft.slug is not None:
+            self._pin_route_date(draft, frontmatter.get("date"))
 
         if base_version != draft.version_no:
             raise ApiError(
@@ -1442,13 +1446,49 @@ class Store:
             )
         draft.slug = candidate
         draft.image_dir = image_dir
-        # ADR 022: stamped here, not only at first publish (record_publish_result
-        # does the same thing for a draft written before this existed). The
-        # pin is the moment the filename and url are derived from the date
-        # (post_filename, post_url), so a date that drifted between preview
-        # and publish would move the post's own url out from under it.
-        if not draft.frontmatter.get("date"):
-            draft.frontmatter = {**draft.frontmatter, "date": convert.stamp_publish_date()}
+        self._pin_route_date(draft)
+
+    def _pin_route_date(self, draft: Draft, incoming: Any = None) -> None:
+        """Pin what the filename and url are built from, once (ADR 028).
+
+        The stored date comes before `incoming` so a record pinned before
+        `route_date` existed keeps its url when a save changes or clears it.
+        """
+        if draft.route_date:
+            return
+        for value in (draft.frontmatter.get("date"), self.prior_publication_date(draft), incoming):
+            if convert.parsed_date(value) is not None:
+                draft.route_date = str(value)
+                return
+        draft.route_date = convert.stamp_publish_date()
+
+    def prior_publication_date(self, draft: Draft) -> str | None:
+        """The date of an actual earlier publication (ADR 028), or None.
+
+        `draft.published` is written when a PR opens, so on its own it proves
+        nothing. It counts for a legacy record that is live on main, or for a
+        legacy unpublish whose own PR is recorded as merged.
+        """
+        live = draft.live_published
+        if live is None and self.is_live_on_main(draft):
+            live = draft.published
+        known = (live or {}).get("date") or draft.first_published_date
+        if known:
+            return str(known)
+        record = draft.published or {}
+        number = record.get("pr_number")
+        if (
+            record.get("kind") == "unpublish"
+            and record.get("date")
+            and isinstance(number, int)
+            and self._find_pr_event(draft.id, "merged", number) is not None
+        ):
+            return str(record["date"])
+        return None
+
+    def _note_first_publication(self, draft: Draft, record: dict[str, Any] | None) -> None:
+        if not draft.first_published_date and record and record.get("date"):
+            draft.first_published_date = str(record["date"])
 
     def _queue_run(
         self,
@@ -1723,8 +1763,13 @@ class Store:
                 422, "feedback_required", f"action {action!r} requires feedback", action=action
             )
 
-        if action in ("preview", "approve") and draft.slug is None:
-            self._pin_slug(draft)
+        if action in ("preview", "approve"):
+            if draft.slug is None:
+                self._pin_slug(draft)
+            else:
+                # A record pinned before `route_date` existed (ADR 028): pin it
+                # now, so the preview and the publish agree on one url.
+                self._pin_route_date(draft)
 
         from_status = draft.status
         draft.status = transition.to_status
@@ -2681,13 +2726,14 @@ class Store:
         (nothing here is authored content), and it never changes
         `draft.status` (the transition table decides that on the merge
         the watcher later observes, not on the run that opened the PR).
-        First publish also stamps `frontmatter["date"]` when the draft had
-        none, so a republish and reconciliation's content_drift check both
-        have a stable date to work from without recomputing it.
+        `date` lands on the record only, never in `draft.frontmatter`: a PR
+        that closes unmerged must not leave its attempt's date behind looking
+        like an editorial one (ADR 028).
         """
         draft = self.get_draft(draft_id)
-        if not draft.frontmatter.get("date"):
-            draft.frontmatter = {**draft.frontmatter, "date": date}
+        # Before `draft.published` is replaced: it may be the only evidence.
+        if not draft.first_published_date:
+            draft.first_published_date = self.prior_publication_date(draft)
         if (
             draft.live_published is None
             and draft.published is not None
@@ -2739,6 +2785,15 @@ class Store:
         """
         body = to_lf(body)
         draft = self.get_draft(draft_id)
+        # ADR 028: main carries the date Chronicle generated. Coming back
+        # unchanged, it is still not an editorial one.
+        if not draft.frontmatter.get("date"):
+            generated = (
+                (draft.published or {}).get("date"),
+                self.prior_publication_date(draft),
+            )
+            if any(convert.same_instant(frontmatter.get("date"), value) for value in generated):
+                frontmatter = {k: v for k, v in frontmatter.items() if k != "date"}
         version = Version(
             draft_id=draft_id,
             version_no=draft.version_no + 1,
@@ -2753,6 +2808,9 @@ class Store:
         self._write_json(
             self._version_path(draft_id, version.version_no), version.model_dump(mode="json")
         )
+        if draft.slug is not None:
+            self._pin_route_date(draft, frontmatter.get("date"))
+        self._note_first_publication(draft, draft.live_published)
         draft.frontmatter = frontmatter
         draft.title = str(frontmatter.get("title") or draft.title)
         draft.body = body
@@ -2961,7 +3019,10 @@ class Store:
             ):
                 new_live_published = dict(draft.published)
                 update_live = draft.live_published != new_live_published
+                self._note_first_publication(draft, draft.live_published)
+                self._note_first_publication(draft, new_live_published)
             elif effective_kind == "unpublish" and draft.live_published is not None:
+                self._note_first_publication(draft, draft.live_published)
                 new_live_published = None
                 update_live = True
 
@@ -3229,9 +3290,13 @@ class Store:
             from_status = draft.status
             draft.status = new_status
             if new_status == "unpublished":
+                self._note_first_publication(draft, draft.live_published)
                 draft.live_published = None
-            elif new_status == "published" and draft.live_published is None and draft.published:
-                draft.live_published = dict(draft.published)
+            elif new_status == "published":
+                self._note_first_publication(draft, draft.live_published)
+                if draft.live_published is None and draft.published:
+                    draft.live_published = dict(draft.published)
+                    self._note_first_publication(draft, draft.live_published)
             draft.updated_at = now_stamp()
             self._write_json(self._draft_path(draft.id), draft.model_dump(mode="json"))
             self._append_event(

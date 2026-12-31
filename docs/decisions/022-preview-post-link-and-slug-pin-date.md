@@ -1,6 +1,6 @@
 # 022: a preview links to the post itself, and its date is pinned with the slug
 
-- **Status:** accepted
+- **Status:** accepted; date stamping superseded by ADR 028
 - **Date:** 2026-09-21
 
 ## Context

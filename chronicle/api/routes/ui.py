@@ -652,11 +652,10 @@ def _build_frontmatter(
 ) -> dict[str, Any]:
     frontmatter = dict(existing)
     frontmatter["title"] = form.get("title", "").strip()
-    value = form.get("date", "").strip()
-    if value:
-        frontmatter["date"] = value
-    else:
-        frontmatter.pop("date", None)
+    # A form without the field keeps the stored date. An empty field is sent
+    # as is: `Store.save_draft` reads it as "clear the date" (ADR 028).
+    if "date" in form:
+        frontmatter["date"] = form["date"].strip()
     _apply_summary_or_description(frontmatter, existing, form.get("summary", "").strip())
     if pinned_slug:
         # The url field is readonly once a slug is pinned (`draft.slug`,

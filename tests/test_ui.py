@@ -813,23 +813,58 @@ def test_editor_shows_the_post_link_first_and_the_site_link_second(
     assert f'(<a href="/preview/{draft.slug}/">site</a>)' in board.text
 
 
-def test_editor_save_with_a_cleared_date_field_keeps_the_pinned_stamp(
+@pytest.mark.parametrize("pinned", [False, True])
+def test_editor_save_without_a_date_field_keeps_the_date(
+    client: TestClient, services: Services, pinned: bool
+) -> None:
+    draft_id = make_draft(services, "drafting", title="Dated post")
+    draft = services.store.get_draft(draft_id)
+    dated = "2020-01-01T00:00:00-06:00"
+    services.store.save_draft(
+        draft_id,
+        "ghostwriter",
+        draft.version_no,
+        {**draft.frontmatter, "date": dated},
+        draft.body,
+    )
+    if pinned:
+        services.store.act_on_draft(draft_id, "preview", "ghostwriter", actor_is_ui=False)
+    draft = services.store.get_draft(draft_id)
+
+    form = _save_form(draft, title=draft.title)
+    form.pop("date", None)
+    response = client.post(f"/content/drafts/{draft_id}/save", data=form)
+    assert response.status_code == 200
+
+    assert services.store.get_draft(draft_id).frontmatter["date"] == dated
+
+
+def test_editor_save_with_a_cleared_date_field_drops_the_date_and_keeps_routing(
     client: TestClient, services: Services
 ) -> None:
-    """ADR 022: the editor's Date field posts empty the same way an API save
-    can omit the key; once the slug is pinned, clearing it must not lose the
-    stamp `_pin_slug` wrote."""
+    """ADR 028: clearing the Date field means "use publication time"; the
+    pinned routing date, and so the url, does not move."""
     draft_id = make_draft(services, "drafting", title="Dated post")
+    draft = services.store.get_draft(draft_id)
+    services.store.save_draft(
+        draft_id,
+        "ghostwriter",
+        draft.version_no,
+        {**draft.frontmatter, "date": "2020-01-01T00:00:00-06:00"},
+        draft.body,
+    )
     services.store.act_on_draft(draft_id, "preview", "ghostwriter", actor_is_ui=False)
     draft = services.store.get_draft(draft_id)
-    stamped = draft.frontmatter["date"]
-    assert stamped
+    pinned = draft.route_date
+    assert pinned == "2020-01-01T00:00:00-06:00"
 
     form = _save_form(draft, title=draft.title, date="")
     response = client.post(f"/content/drafts/{draft_id}/save", data=form)
     assert response.status_code == 200
 
-    assert services.store.get_draft(draft_id).frontmatter["date"] == stamped
+    saved = services.store.get_draft(draft_id)
+    assert "date" not in saved.frontmatter
+    assert saved.route_date == pinned
 
 
 def test_editor_derives_the_post_link_for_a_legacy_run_with_no_post_url(

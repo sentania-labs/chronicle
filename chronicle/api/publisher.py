@@ -40,8 +40,8 @@ log = logging.getLogger("chronicle.api.publisher")
 
 PUBLISHER_ACTOR = "chronicle-publisher"
 PUBLISHER_RUN_KINDS = ("publish", "unpublish", "delete")
-# ADR 022: the stamp itself now lives in convert.py, so store._pin_slug can
-# use the same clock without publisher.py and store.py importing each other.
+# The clock lives in convert.py, so store._pin_slug can use it without
+# publisher.py and store.py importing each other.
 PUBLISH_TZ = convert.PUBLISH_TZ
 stamp_publish_date = convert.stamp_publish_date
 HEARTBEAT_PATH = ("state", "publisher", "heartbeat.json")
@@ -244,12 +244,21 @@ def _publish(
     # Check for dangling image references before conversion (issue 86).
     _check_missing_image_refs(draft)
 
-    prior_record = draft.live_published or draft.published
-    date = (prior_record or {}).get("date") or draft.frontmatter.get("date") or stamp_publish_date()
+    # `live_record` is what is on main now, for the stale-image cleanup below.
+    # `draft.published` counts only for a legacy record with no
+    # `live_published`.
+    live_record = draft.live_published
+    if live_record is None and store.is_live_on_main(draft):
+        live_record = draft.published
+    prior_date = store.prior_publication_date(draft)
+    # ADR 028: both stamps come from the run's creation time, so a requeued run
+    # commits the same file and a fresh attempt after a failure gets a new one.
+    run_date = convert.publish_date_from(run.created_at)
     stamped_frontmatter = dict(draft.frontmatter)
-    stamped_frontmatter.setdefault("date", date)
-    if prior_record:
-        stamped_frontmatter["lastmod"] = stamp_publish_date()
+    if not stamped_frontmatter.get("date"):
+        stamped_frontmatter["date"] = prior_date or run_date
+    if live_record or prior_date:
+        stamped_frontmatter["lastmod"] = run_date
     linted_body, lint_warnings = lint.lint_and_normalize_body(draft.body, slug=draft.slug)
     for warning in lint_warnings:
         log.info("run %s: lint: %s", run.id, warning)
@@ -289,9 +298,6 @@ def _publish(
     # (what is actually on main) rather than an unmerged republish PR's
     # `draft.published`, falling back to `draft.published` only for legacy live
     # records written before `live_published` existed.
-    live_record = draft.live_published
-    if live_record is None and store.is_live_on_main(draft):
-        live_record = draft.published
     prior_paths = (
         set()
         if not live_record or live_record.get("kind") == "unpublish"
@@ -302,7 +308,7 @@ def _publish(
         entries.append({"path": stale_path, "mode": "100644", "type": "blob", "sha": None})
 
     tree_sha = ops.create_tree(base_tree, entries)
-    verb = "update" if prior_record else "publish"
+    verb = "update" if live_record or prior_date else "publish"
     commit_sha = ops.create_commit(f"chronicle: {verb} {draft.slug}", tree_sha, [base_sha])
 
     branch = f"post/{draft.slug}"

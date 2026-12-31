@@ -109,7 +109,7 @@ def test_pr_body_links_the_post_first_and_the_preview_site_second(store: Store) 
 
 def test_pr_body_derives_the_post_link_when_the_run_predates_post_url(store: Store) -> None:
     """Issue #61: a preview run recorded before ADR 022 has no `post_url`,
-    but the approved draft is pinned with a slug and a date, so the PR body
+    but the draft is pinned with a slug and the run has a timestamp, so the PR body
     still links the post itself rather than only the preview site's root."""
     draft, _ = store.create_draft("scott")
     store.save_draft(draft.id, "scott", 0, {"title": "My First Post"}, "Hello, world.\n")
@@ -124,7 +124,7 @@ def test_pr_body_derives_the_post_link_when_the_run_predates_post_url(store: Sto
     store.act_on_draft(draft.id, "submit", "scott", True)
     draft, run = store.act_on_draft(draft.id, "approve", "scott", True)
     assert run is not None
-    stamp = draft.frontmatter["date"][:7].replace("-", "/")
+    stamp = store.get_run(preview_run.id).created_at[:7].replace("-", "/")
     derived = f"https://x/preview/my-first-post/{stamp}/my-first-post/"
     target, ops = _target()
     publisher.run_one(store, target, run)

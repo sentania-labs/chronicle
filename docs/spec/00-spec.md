@@ -151,8 +151,9 @@ Rules:
   closed-without-merge unpublish PR clears `delete_pending` and restores
   editability at the prior status. A `deleted` post is frozen until `restore`
   returns it to `drafting` with its slug, `image_dir`, url, and date intact.
-- Republish reuses the original publish date. First publish stamps today in
-  America/Chicago.
+- Republish reuses the original publish date. First publish of an undated post
+  stamps the publish time in America/Chicago; the filename and url stay as
+  pinned with the slug (ADR 028).
 - Every transition writes an event. Events are the wake source for a future
   supervisor and the audit trail for people.
 

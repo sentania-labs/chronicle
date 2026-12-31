@@ -159,6 +159,14 @@ class Draft(BaseModel):
     # draft that already has a url), the pinned slug otherwise. Set at the
     # same moment the slug is pinned (import, or first preview/approve).
     image_dir: str | None = None
+    # ADR 028: what the filename and default url are built from, pinned with
+    # the slug. Routing only, never a publication date: `frontmatter["date"]`
+    # holds a date only when somebody (or a prior publication) set one. None on
+    # a record pinned before this field, which routes by its frontmatter date.
+    route_date: str | None = None
+    # The date the post carried when it was first observed live on main. Kept
+    # through an unpublish, which clears `live_published`.
+    first_published_date: str | None = None
     title: str = ""
     frontmatter: dict[str, Any] = {}
     body: str = ""

@@ -407,14 +407,11 @@ and `test` jobs run; `make build` builds all three Docker targets locally.
   `Store.resolve_run_post_url` rather than growing its own copy, and it
   never writes anything back to the run, the draft, or any version. It
   still falls back to `preview_url` (the site root) when no derivation is
-  possible: no slug, no `preview_url`, or no date at all. The date itself
-  is pinned at the same moment as the slug (`store._pin_slug`, ADR 022), not
-  only at first
-  publish, since the filename and default `url` are both derived from it.
-  `_pin_slug` never runs a second time once `draft.slug` is set, so
-  `Store.save_draft` carries the stored date forward whenever a save on an
-  already-pinned draft omits it (an API caller that drops the key, or the
-  editor's Date field cleared); a hand-set different date still wins.
+  possible: no slug, no `preview_url`, or no date at all.
+- **The routing date is not the publication date (ADR 028).**
+  `Draft.route_date`, pinned with the slug, builds the filename and default
+  `url`. `frontmatter["date"]` holds only a date somebody set; never stamp one
+  into a draft. A save omitting `date` keeps it, `""` clears it.
 - **Scheduled backups never widen what a bundle holds.**
   `api/scheduled_backup.py` only calls `backup.create_backup` and ships the
   result (ADR 024). Its settings file carries an encrypted S3 secret and is
