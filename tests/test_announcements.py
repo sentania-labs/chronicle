@@ -534,15 +534,17 @@ def test_a_body_change_on_a_published_draft_still_moves_it_to_drafting(store: St
 
 
 def _previewed_fresh_draft(store: Store) -> str:
-    """A new, undated draft through its real first preview: `_pin_slug` stamps
-    the slug and date onto the draft without writing a version, which is the
-    ordinary path the fingerprint on the run has to survive."""
+    """A new, undated draft through its real first preview: `_pin_slug` pins
+    the slug and `route_date` onto the draft, with no editorial `date`, without
+    writing a version, which is the ordinary path the fingerprint on the run has
+    to survive."""
     draft, _warnings = store.create_draft("ghostwriter")
     store.save_draft(draft.id, "ghostwriter", 0, {"title": "Fresh Post"}, "body")
     _draft, run = store.act_on_draft(draft.id, "preview", "editor", True)
     assert run is not None
     built = store.get_draft(draft.id)
-    assert built.slug is not None and "date" in built.frontmatter
+    assert built.slug is not None and built.route_date is not None
+    assert "date" not in built.frontmatter
     store.start_run(
         run.id,
         "builder-1",

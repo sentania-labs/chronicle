@@ -1229,9 +1229,8 @@ class Store:
         # publication time. Routing is pinned separately, so neither moves it.
         if frontmatter.get("date") == "":
             frontmatter = {k: v for k, v in frontmatter.items() if k != "date"}
-        elif "date" not in frontmatter:
-            if draft.frontmatter.get("date"):
-                frontmatter = {**frontmatter, "date": draft.frontmatter["date"]}
+        elif "date" not in frontmatter and draft.frontmatter.get("date"):
+            frontmatter = {**frontmatter, "date": draft.frontmatter["date"]}
         if draft.slug is not None:
             self._pin_route_date(draft, frontmatter.get("date"))
 
