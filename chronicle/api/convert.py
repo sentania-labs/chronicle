@@ -65,15 +65,33 @@ POSTS_DIR = "content/posts"
 STATIC_IMAGES_DIR = "static/images"
 
 # Spec section 5: "First publish stamps today in America/Chicago", regardless
-# of what timezone the container itself runs in. ADR 022: the slug pin
-# (`store.Store._pin_slug`) stamps a missing date with the same clock, since
-# the pin is the moment the filename and url are derived from it, not first
-# preview or publish alone.
+# of what timezone the container itself runs in. ADR 028: the slug pin
+# (`store.Store._pin_slug`) pins the routing date with the same clock.
 PUBLISH_TZ = ZoneInfo("America/Chicago")
 
 
 def stamp_publish_date() -> str:
     return datetime.now(tz=PUBLISH_TZ).isoformat(timespec="seconds")
+
+
+def publish_date_from(stamp: str) -> str:
+    """A recorded instant (a publish run's `created_at`) as a publication date."""
+    return datetime.fromisoformat(stamp).astimezone(PUBLISH_TZ).isoformat(timespec="seconds")
+
+
+def same_instant(left: Any, right: Any) -> bool:
+    """True when two frontmatter dates name the same moment, however written."""
+    if not left or not right:
+        return False
+    try:
+        return datetime.fromisoformat(str(left)) == datetime.fromisoformat(str(right))
+    except ValueError:
+        return str(left) == str(right)
+
+
+def publication_date(draft: Draft) -> str | None:
+    """The date of an actual publication, or None for a post never on main."""
+    return (draft.live_published or {}).get("date") or draft.first_published_date or None
 
 
 # The two ways a post reaches an image, the same pair `store.py` scans for on
@@ -147,11 +165,23 @@ def post_date(frontmatter: dict[str, Any]) -> date:
     return _parsed_frontmatter_date(frontmatter) or datetime.now().astimezone().date()
 
 
+def parsed_date(value: Any) -> date | None:
+    return _parsed_frontmatter_date({"date": value})
+
+
+def _route_frontmatter(draft: Draft) -> dict[str, Any]:
+    """The frontmatter the filename and default url are built from (ADR 028):
+    the pinned routing date outranks whatever editorial date the post carries."""
+    if parsed_date(draft.route_date) is None:
+        return draft.frontmatter
+    return {**draft.frontmatter, "date": draft.route_date}
+
+
 def post_filename(draft: Draft, slug: str) -> str:
     # ADR 017: Hugo does not govern content filenames at all, so this stays
     # an observed convention read off the real posts, never something a
     # site's own `hugo config` could confirm or replace.
-    return f"{post_date(draft.frontmatter).isoformat()}-{slug}.md"
+    return f"{post_date(_route_frontmatter(draft)).isoformat()}-{slug}.md"
 
 
 def post_path(
@@ -216,7 +246,7 @@ def _post_url_from_frontmatter(frontmatter: dict[str, Any], slug: str) -> str:
 
 
 def post_url(draft: Draft, slug: str) -> str:
-    return _post_url_from_frontmatter(draft.frontmatter, slug)
+    return _post_url_from_frontmatter(_route_frontmatter(draft), slug)
 
 
 # A browser normalises a URL path's dot segments before it ever requests
@@ -614,13 +644,13 @@ def convert(
     frontmatter = dict(draft.frontmatter)
     frontmatter["draft"] = False
     frontmatter["url"] = post_url(draft, slug)
-    # A draft normally has its date stamped at the slug pin (ADR 022) or at
-    # first publish (`store.record_publish_result`), both before this ever
-    # runs; this only fires for a draft built by hand (a test) or written
-    # before either stamp existed. `post_date` is what `url` above and
-    # `post_filename` already use, so this never disagrees with them.
+    # ADR 028: the publisher sets the date before calling. Here it is missing
+    # only for a preview or dry run: show the prior publication date, else the
+    # pinned routing date so rebuilds agree. Neither is written to the draft.
     if not frontmatter.get("date"):
-        frontmatter["date"] = post_date(draft.frontmatter).isoformat()
+        frontmatter["date"] = (
+            publication_date(draft) or draft.route_date or post_date(draft.frontmatter).isoformat()
+        )
     for key in IMAGE_FRONTMATTER_KEYS:
         value = frontmatter.get(key)
         if isinstance(value, str) and value.strip():

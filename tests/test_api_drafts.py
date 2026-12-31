@@ -389,8 +389,7 @@ def test_preview_and_status_derive_post_url_when_the_run_predates_it(
             "slug": "drift-and-recovery",
         },
     )
-    draft = store.get_draft(draft_id)
-    stamp = draft.frontmatter["date"][:7].replace("-", "/")
+    stamp = store.get_run(run_id).created_at[:7].replace("-", "/")
     derived = f"https://x/preview/drift-and-recovery/{stamp}/drift-and-recovery/"
 
     status = client.get(f"/v1/drafts/{draft_id}/status", headers=auth(agent_token)).json()

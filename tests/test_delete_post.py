@@ -787,7 +787,8 @@ def test_delete_published_unpublishes_merges_to_deleted_reconciles_quiet_and_res
     original = store.get_draft(draft_id)
     original_slug = original.slug
     original_image_dir = original.image_dir
-    original_date = original.frontmatter["date"]
+    original_date = original.first_published_date
+    assert original_date
 
     pending, unpub_run = store.act_on_draft(draft_id, "delete", "editor", True)
     assert pending.status == "published"
@@ -826,7 +827,7 @@ def test_delete_published_unpublishes_merges_to_deleted_reconciles_quiet_and_res
     assert restored.slug == original_slug
     assert restored.image_dir == original_image_dir
     assert restored.frontmatter["url"] == "/2026/08/same-address/"
-    assert restored.frontmatter["date"] == original_date
+    assert restored.first_published_date == original_date
 
     store.act_on_draft(draft_id, "submit", "editor", True)
     _, repub_run = store.act_on_draft(draft_id, "approve", "editor", True)
